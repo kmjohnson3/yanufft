@@ -66,8 +66,8 @@ if __name__ == "__main__":
         dcf = dcf.to(torch_device)
 
         # YANUFFT Results
-        kdata = yanufft.ops.NUFFT.apply(coord, image, smaps)
-        out_image = yanufft.ops.NUFFTadjoint.apply(coord, kdata * dcf, smaps)
+        kdata = yanufft.ops.SENSE.apply(coord, image, smaps)
+        out_image = yanufft.ops.SENSEadjoint.apply(coord, kdata * dcf, smaps)
 
         import sigpy as sp
         import sigpy.mri as mri

@@ -69,13 +69,13 @@ if __name__ == "__main__":
         end_event = torch.cuda.Event(enable_timing=True)
 
         start_event.record()
-        grid = yanufft.ops.NUFFT.apply(coord, image, smaps)
+        grid = yanufft.ops.SENSE.apply(coord, image, smaps)
         torch.cuda.synchronize()  # Wait for all kernels to finish
         end_event.record()
         time_nufft = start_event.elapsed_time(end_event)  # Time in milliseconds
 
         start_event.record()
-        out_image = yanufft.ops.NUFFTadjoint.apply(coord, grid * dcf, smaps)
+        out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps)
         torch.cuda.synchronize()  # Wait for all kernels to finish
         end_event.record()
         time_nufft_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds
