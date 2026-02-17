@@ -124,21 +124,21 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
     // Check input
     TORCH_CHECK(input.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(input.dtype() == torch::kComplexFloat, "Only complex float64 tensors supported");
-    TORCH_CHECK(input.dim() == 3, "Expected 3D tensor");
+    TORCH_CHECK(input.dim() == 3 || input.dim() == 2, "Expected 2D or 3D tensor");
 
     // Check coordinates
     TORCH_CHECK(coords.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(coords.dtype() == torch::kFloat, "Only float32 tensors supported");
     TORCH_CHECK(coords.dim() == 2, "Expected 2D tensor for coordinates");
-    TORCH_CHECK(coords.size(1) == 3, "Expected coordinate tensor of size (N, 3)");
+    TORCH_CHECK(coords.size(1) == 3 || coords.size(1) == 2, "Expected coordinate tensor of size (N, 3) or (N, 2)");
 
-    // Grab access to the data for each tensoe
-    auto inputA = input.accessor<c10::complex<float>, 3>();
+    // Grab access to the data for each tensor
     auto coordsA = coords.accessor<float, 2>();
 
-    // Number of points
+    // Number of points and dimensions
     auto Npts = coords.size(0);
-    
+    auto Ndim = coords.size(1);
+
     // Allocate grid to contain the gridded data
     at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
     at::Tensor kdata = torch::zeros( {Npts}, options);
@@ -147,77 +147,151 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
     // grab the correct kernel
     KspaceKernel* kernel = new KBKspaceKernel();
 
-    // Set kernel parameters
-    float half_width_x = width / 2.0;
-    float half_width_y = width / 2.0;
-    float half_width_z = width / 2.0;
-    float param_x = beta;
-    float param_y = beta;
-    float param_z = beta;
-    
-    // Grab image size for bounds checking
-    auto nz = input.size(0);
-    auto ny = input.size(1);
-    auto nx = input.size(2);
+    switch(Ndim){
+        case(2):{
+            // Grab access to the data for each tensor
+            auto inputA = input.accessor<c10::complex<float>, 2>();
 
-    // Integrate the kernel to normalize it
-    float kernel_norm = 0.0;
-    for(float k = 0; k <= 1.0; k+=0.01){
-        kernel_norm += 0.02*kernel->kernel(k, param_x);
-    }
-    kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_z * half_width_y * half_width_x );
-    kernel_norm = 1.0 / (8.0 * half_width_x * half_width_y * half_width_z);
+            // Set kernel parameters
+            float half_width_x = width / 2.0;
+            float half_width_y = width / 2.0;
+            float param_x = beta;
+            float param_y = beta;
+            
+            // Grab image size for bounds checking
+            auto ny = input.size(0);
+            auto nx = input.size(1);
 
-    // Loop over all points
-    #pragma omp parallel for
-    for(auto idx=0; idx<Npts; ++idx){
-        
-        // Grab coordinate for that point
-        auto kz = coordsA[idx][0];
-        auto ky = coordsA[idx][1];
-        auto kx = coordsA[idx][2];
-        
-        // Start point
-        auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
-        auto y0 = static_cast<int>(std::ceil(ky - half_width_y));
-        auto z0 = static_cast<int>(std::ceil(kz - half_width_z));
-
-        // End point
-        auto x1 = static_cast<int>(std::floor(kx + half_width_x));
-        auto y1 = static_cast<int>(std::floor(ky + half_width_y));
-        auto z1 = static_cast<int>(std::floor(kz + half_width_z));
-        
-        // Skip any point not fully in the grid domain
-        if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
-            continue;
-        }
-
-        for(auto z = z0; z <= z1; ++z){
-            float wz = kernel_norm * kernel->kernel(( (float)z - kz) / (half_width_z), param_z);
-            if( chop ){
-                wz *= ((float)(2 * (z % 2) - 1));
+            // Integrate the kernel to normalize it
+            float kernel_norm = 0.0;
+            for(float k = 0; k <= 1.0; k+=0.01){
+                kernel_norm += 0.02*kernel->kernel(k, param_x);
             }
+            kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_y * half_width_x );
+            kernel_norm = 1.0 / (4.0 * half_width_x * half_width_y );
 
-            for(auto y = y0; y<= y1; ++y){
-                float wy = wz * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
-                if( chop ){
-                    wy *= ((float)(2 * (y % 2) - 1));
+            // Loop over all points
+            #pragma omp parallel for
+            for(auto idx=0; idx<Npts; ++idx){
+                
+                // Grab coordinate for that point
+                auto ky = coordsA[idx][0];
+                auto kx = coordsA[idx][1];
+                
+                // Start point
+                auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
+                auto y0 = static_cast<int>(std::ceil(ky - half_width_y));
+
+                // End point
+                auto x1 = static_cast<int>(std::floor(kx + half_width_x));
+                auto y1 = static_cast<int>(std::floor(ky + half_width_y));
+                
+                // Skip any point not fully in the grid domain
+                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) ){
+                    continue;
                 }
 
-                for(auto x = x0; x<= x1; ++x){
-                    float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
+                for(auto y = y0; y<= y1; ++y){
+                    float wy = kernel_norm * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
                     if( chop ){
-                        w *= ((float)(2 * (x % 2) - 1));
+                        wy *= ((float)(2 * (y % 2) - 1));
                     }
 
-                    kdataA[idx] += w * inputA[z][y][x];
-                    
-                } // x-kernel
-            } // y-kernel
-        } // z-kernel
+                    for(auto x = x0; x<= x1; ++x){
+                        float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
+                        if( chop ){
+                            w *= ((float)(2 * (x % 2) - 1));
+                        }
 
-    } // Points
+                        kdataA[idx] += w * inputA[y][x];
+                        
+                    } // x-kernel
+                } // y-kernel
 
+            } // Points
+
+            return kdata;
+        }break;
+
+        case(3):{
+            // Grab access to the data for each tensor
+            auto inputA = input.accessor<c10::complex<float>, 3>();
+
+            // Set kernel parameters
+            float half_width_x = width / 2.0;
+            float half_width_y = width / 2.0;
+            float half_width_z = width / 2.0;
+            float param_x = beta;
+            float param_y = beta;
+            float param_z = beta;
+            
+            // Grab image size for bounds checking
+            auto nz = input.size(0);
+            auto ny = input.size(1);
+            auto nx = input.size(2);
+
+            // Integrate the kernel to normalize it
+            float kernel_norm = 0.0;
+            for(float k = 0; k <= 1.0; k+=0.01){
+                kernel_norm += 0.02*kernel->kernel(k, param_x);
+            }
+            kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_z * half_width_y * half_width_x );
+            kernel_norm = 1.0 / (8.0 * half_width_x * half_width_y * half_width_z);
+
+            // Loop over all points
+            #pragma omp parallel for
+            for(auto idx=0; idx<Npts; ++idx){
+                
+                // Grab coordinate for that point
+                auto kz = coordsA[idx][0];
+                auto ky = coordsA[idx][1];
+                auto kx = coordsA[idx][2];
+                
+                // Start point
+                auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
+                auto y0 = static_cast<int>(std::ceil(ky - half_width_y));
+                auto z0 = static_cast<int>(std::ceil(kz - half_width_z));
+
+                // End point
+                auto x1 = static_cast<int>(std::floor(kx + half_width_x));
+                auto y1 = static_cast<int>(std::floor(ky + half_width_y));
+                auto z1 = static_cast<int>(std::floor(kz + half_width_z));
+                
+                // Skip any point not fully in the grid domain
+                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
+                    continue;
+                }
+
+                for(auto z = z0; z <= z1; ++z){
+                    float wz = kernel_norm * kernel->kernel(( (float)z - kz) / (half_width_z), param_z);
+                    if( chop ){
+                        wz *= ((float)(2 * (z % 2) - 1));
+                    }
+
+                    for(auto y = y0; y<= y1; ++y){
+                        float wy = wz * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
+                        if( chop ){
+                            wy *= ((float)(2 * (y % 2) - 1));
+                        }
+
+                        for(auto x = x0; x<= x1; ++x){
+                            float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
+                            if( chop ){
+                                w *= ((float)(2 * (x % 2) - 1));
+                            }
+
+                            kdataA[idx] += w * inputA[z][y][x];
+                            
+                        } // x-kernel
+                    } // y-kernel
+                } // z-kernel
+
+            } // Points
+
+            return kdata;
+        }break;
+    }
+    
     return kdata;
 }
 
@@ -250,7 +324,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
     TORCH_CHECK(coords.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(coords.dtype() == torch::kFloat, "Only float32 tensors supported");
     TORCH_CHECK(coords.dim() == 2, "Expected 2D tensor for coordinates");
-    TORCH_CHECK(coords.size(1) == 3, "Expected coordinate tensor of size (N, 3)");
+    TORCH_CHECK(coords.size(1) == 3 || coords.size(1) == 2, "Expected coordinate tensor of size (N, 3) or (N, 2)");
 
     // Check image size
     TORCH_CHECK(N.device().is_cpu(), "Only CPU tensors supported");
@@ -260,101 +334,195 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
     auto kdataA = kdata.accessor<c10::complex<float>, 1>();
     auto coordsA = coords.accessor<float, 2>();
 
-    // Number of points
+    // Number of points and dimensions
     auto Npts = coords.size(0);
-    
-    // grab image size
-    auto nz = N.accessor<long, 1>()[0];
-    auto ny = N.accessor<long, 1>()[1];
-    auto nx = N.accessor<long, 1>()[2];
-    
-    // Allocate grid to contain the gridded data
-    at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
-    at::Tensor grid = torch::zeros( {nz, ny, nx}, options);
-    auto gridA = grid.accessor<c10::complex<float>, 3>();
+    auto Ndim = coords.size(1);
 
-    // grab the correct kernel
-    KspaceKernel* kernel = new KBKspaceKernel();
+    switch(Ndim){
+        case(3):{
 
-    // Set kernel parameters
-    float half_width_x = width / 2.0;
-    float half_width_y = width / 2.0;
-    float half_width_z = width / 2.0;
-    float param_x = beta;
-    float param_y = beta;
-    float param_z = beta;
- 
-    // Integrate the kernel to normalize it
-    float kernel_norm = 0.0;
-    for(float k = 0; k <= 1.0; k+=0.01){
-        kernel_norm += 0.02*kernel->kernel(k, param_x);
-    }
-    kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_z * half_width_y * half_width_x );
-    kernel_norm = 1.0 / ( 8.0 * half_width_x * half_width_y * half_width_z);
+            // grab image size
+            auto nz = N.accessor<long, 1>()[0];
+            auto ny = N.accessor<long, 1>()[1];
+            auto nx = N.accessor<long, 1>()[2];
+            
+            // Allocate grid to contain the gridded data
+            at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
+            at::Tensor grid = torch::zeros( {nz, ny, nx}, options);
+            auto gridA = grid.accessor<c10::complex<float>, 3>();
 
-    #pragma omp parallel for
-    for(auto idx=0; idx<Npts; ++idx){
+            // grab the correct kernel
+            KspaceKernel* kernel = new KBKspaceKernel();
+
+            // Set kernel parameters
+            float half_width_x = width / 2.0;
+            float half_width_y = width / 2.0;
+            float half_width_z = width / 2.0;
+            float param_x = beta;
+            float param_y = beta;
+            float param_z = beta;
         
-        // Grab coordinate for that point
-        auto kz = coordsA[idx][0];
-        auto ky = coordsA[idx][1];
-        auto kx = coordsA[idx][2];
-        
-        // Start point
-        auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
-        auto y0 = static_cast<int>(std::ceil(ky - half_width_y));
-        auto z0 = static_cast<int>(std::ceil(kz - half_width_z));
-
-        // End point
-        auto x1 = static_cast<int>(std::floor(kx + half_width_x));
-        auto y1 = static_cast<int>(std::floor(ky + half_width_y));
-        auto z1 = static_cast<int>(std::floor(kz + half_width_z));
-        
-        // Skip any point not fully in the grid domain
-        if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
-            continue;
-        }
-
-        for(auto z = z0; z <= z1; ++z){
-            float wz = kernel_norm*kernel->kernel(((float)z - kz) / (half_width_z), param_z);
-            if (chop){
-                wz *= ((float)(2 * (z % 2) - 1));
+            // Integrate the kernel to normalize it
+            float kernel_norm = 0.0;
+            for(float k = 0; k <= 1.0; k+=0.01){
+                kernel_norm += 0.02*kernel->kernel(k, param_x);
             }
+            kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_z * half_width_y * half_width_x );
+            kernel_norm = 1.0 / ( 8.0 * half_width_x * half_width_y * half_width_z);
 
-            for(auto y = y0; y<= y1; ++y){
-                float wy = wz * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
-                if (chop){
-                    wy *= ((float)(2 * (y % 2) - 1));
+            #pragma omp parallel for
+            for(auto idx=0; idx<Npts; ++idx){
+                
+                // Grab coordinate for that point
+                auto kz = coordsA[idx][0];
+                auto ky = coordsA[idx][1];
+                auto kx = coordsA[idx][2];
+                
+                // Start point
+                auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
+                auto y0 = static_cast<int>(std::ceil(ky - half_width_y));
+                auto z0 = static_cast<int>(std::ceil(kz - half_width_z));
+
+                // End point
+                auto x1 = static_cast<int>(std::floor(kx + half_width_x));
+                auto y1 = static_cast<int>(std::floor(ky + half_width_y));
+                auto z1 = static_cast<int>(std::floor(kz + half_width_z));
+                
+                // Skip any point not fully in the grid domain
+                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
+                    continue;
                 }
 
-                for(auto x = x0; x<= x1; ++x){
-                    float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
+                for(auto z = z0; z <= z1; ++z){
+                    float wz = kernel_norm*kernel->kernel(((float)z - kz) / (half_width_z), param_z);
                     if (chop){
-                        w *= ((float)(2 * (x % 2) - 1));
+                        wz *= ((float)(2 * (z % 2) - 1));
                     }
-                    
-                    // Grab weighted data point
-                    c10::complex<float> weighted_value = w * kdataA[idx];
-                    float real_weighted_value = weighted_value.real();
-                    float imag_weighted_value = weighted_value.imag();
 
-                    // Grab pointers to grid location
-                    float *R = reinterpret_cast<float *>(&gridA[z][y][x].real_);
-                    float *I = reinterpret_cast<float *>(&gridA[z][y][x].imag_);
-                    
-                    // Atomic adds to prevent race conditions
-                    #pragma omp atomic
-                    *R += real_weighted_value;
-                    
-                    #pragma omp atomic
-                    *I += imag_weighted_value;
+                    for(auto y = y0; y<= y1; ++y){
+                        float wy = wz * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
+                        if (chop){
+                            wy *= ((float)(2 * (y % 2) - 1));
+                        }
 
-                } // x-kernel
-            } // y-kernel
-        } // z-kernel
+                        for(auto x = x0; x<= x1; ++x){
+                            float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
+                            if (chop){
+                                w *= ((float)(2 * (x % 2) - 1));
+                            }
+                            
+                            // Grab weighted data point
+                            c10::complex<float> weighted_value = w * kdataA[idx];
+                            float real_weighted_value = weighted_value.real();
+                            float imag_weighted_value = weighted_value.imag();
 
-    } // Points
+                            // Grab pointers to grid location
+                            float *R = reinterpret_cast<float *>(&gridA[z][y][x].real_);
+                            float *I = reinterpret_cast<float *>(&gridA[z][y][x].imag_);
+                            
+                            // Atomic adds to prevent race conditions
+                            #pragma omp atomic
+                            *R += real_weighted_value;
+                            
+                            #pragma omp atomic
+                            *I += imag_weighted_value;
 
+                        } // x-kernel
+                    } // y-kernel
+                } // z-kernel
+
+            } // Points
+            return grid;
+
+        }break;
+
+        case(2):{
+
+            // grab image size
+            auto ny = N.accessor<long, 1>()[0];
+            auto nx = N.accessor<long, 1>()[1];
+            
+            // Allocate grid to contain the gridded data
+            at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
+            at::Tensor grid = torch::zeros( {ny, nx}, options);
+            auto gridA = grid.accessor<c10::complex<float>, 2>();
+
+            // grab the correct kernel
+            KspaceKernel* kernel = new KBKspaceKernel();
+
+            // Set kernel parameters
+            float half_width_x = width / 2.0;
+            float half_width_y = width / 2.0;
+            float param_x = beta;
+            float param_y = beta;
+        
+            // Integrate the kernel to normalize it
+            float kernel_norm = 0.0;
+            for(float k = 0; k <= 1.0; k+=0.01){
+                kernel_norm += 0.02*kernel->kernel(k, param_x);
+            }
+            kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_y * half_width_x );
+            kernel_norm = 1.0 / ( 4.0 * half_width_x * half_width_y );
+
+            #pragma omp parallel for
+            for(auto idx=0; idx<Npts; ++idx){
+                
+                // Grab coordinate for that point
+                auto ky = coordsA[idx][0];
+                auto kx = coordsA[idx][1];
+                
+                // Start point
+                auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
+                auto y0 = static_cast<int>(std::ceil(ky - half_width_y));
+
+                // End point
+                auto x1 = static_cast<int>(std::floor(kx + half_width_x));
+                auto y1 = static_cast<int>(std::floor(ky + half_width_y));
+                
+                // Skip any point not fully in the grid domain
+                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) ){
+                    continue;
+                }
+
+                for(auto y = y0; y<= y1; ++y){
+                    float wy = kernel_norm * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
+                    if (chop){
+                        wy *= ((float)(2 * (y % 2) - 1));
+                    }
+
+                    for(auto x = x0; x<= x1; ++x){
+                        float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
+                        if (chop){
+                            w *= ((float)(2 * (x % 2) - 1));
+                        }
+                        
+                        // Grab weighted data point
+                        c10::complex<float> weighted_value = w * kdataA[idx];
+                        float real_weighted_value = weighted_value.real();
+                        float imag_weighted_value = weighted_value.imag();
+
+                        // Grab pointers to grid location
+                        float *R = reinterpret_cast<float *>(&gridA[y][x].real_);
+                        float *I = reinterpret_cast<float *>(&gridA[y][x].imag_);
+                        
+                        // Atomic adds to prevent race conditions
+                        #pragma omp atomic
+                        *R += real_weighted_value;
+                        
+                        #pragma omp atomic
+                        *I += imag_weighted_value;
+
+                    } // x-kernel
+                } // y-kernel
+            } // Points
+            
+            return grid;
+        }break;
+    }
+
+    // Should never get here but need to return something to compile
+    at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
+    at::Tensor grid = torch::zeros( {1}, options);
     return grid;
 }
 
