@@ -287,14 +287,17 @@ def _zeropad(input, target_shape, ndim=None):
 
 
 def _crop(input, target_shape, ndim=None):
-    """Zero-pad input to shape.
+    """Crop input to the target shape.
 
     Args:
-        input (array): input array.
-        shape (tuple of ints): output shape.
+        input (array or Tensor): Input array to be cropped.
+        target_shape (tuple of ints): Desired spatial output shape.
+        ndim (int, optional): Number of spatial dimensions (2 or 3) used to
+            select the appropriate cropping routine.
 
     Returns:
-        array: zero-padded array.
+        array or Tensor: Centrally cropped array with the specified
+        target_shape.
     """
 
     if ndim == 3:
@@ -848,7 +851,9 @@ class Sense_op2D():
             # Coordinates
             self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=smaps.device) - self.nx / 2.
             self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=smaps.device) - self.ny / 2.
-            self.XX, self.XY = torch.meshgrid(self.xx, self.xy, indexing='ij')
+            XX_tmp, XY_tmp = torch.meshgrid(self.xx, self.xy, indexing='ij')
+            self.XX = XX_tmp.T
+            self.XY = XY_tmp.T
 
     def forward(self, im: Tensor) -> Tensor:
         
