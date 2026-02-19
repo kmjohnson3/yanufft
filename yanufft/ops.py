@@ -287,14 +287,17 @@ def _zeropad(input, target_shape, ndim=None):
 
 
 def _crop(input, target_shape, ndim=None):
-    """Zero-pad input to shape.
+    """Crop input to the target shape.
 
     Args:
-        input (array): input array.
-        shape (tuple of ints): output shape.
+        input (array or Tensor): Input array to be cropped.
+        target_shape (tuple of ints): Desired spatial output shape.
+        ndim (int, optional): Number of spatial dimensions (2 or 3) used to
+            select the appropriate cropping routine.
 
     Returns:
-        array: zero-padded array.
+        array or Tensor: Centrally cropped array with the specified
+        target_shape.
     """
 
     if ndim == 3:
