@@ -848,7 +848,9 @@ class Sense_op2D():
             # Coordinates
             self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=smaps.device) - self.nx / 2.
             self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=smaps.device) - self.ny / 2.
-            self.XX, self.XY = torch.meshgrid(self.xx, self.xy, indexing='ij')
+            XX_tmp, XY_tmp = torch.meshgrid(self.xx, self.xy, indexing='ij')
+            self.XX = XX_tmp.T
+            self.XY = XY_tmp.T
 
     def forward(self, im: Tensor) -> Tensor:
         
