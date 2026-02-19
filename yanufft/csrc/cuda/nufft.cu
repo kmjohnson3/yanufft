@@ -100,7 +100,7 @@ __global__ void gridding_kernel_2d(
     c10::complex<float> data_val = data[tid];
     
     // Cache the kernel for x since it is reused across the y loop
-    float cached_kernel_x[MAX_KERNEL_WIDTH];
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
     for( int x = x0; x <= x1; ++x ) {
         cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
         if(chop) {
@@ -167,8 +167,8 @@ __global__ void gridding_kernel_3d(
     c10::complex<float> data_val = data[tid];
     
     // Cache the kernel value for y and x since they are reused across the z loop
-    float cached_kernel_x[MAX_KERNEL_WIDTH];
-    float cached_kernel_y[MAX_KERNEL_WIDTH];
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_y[MAX_KERNEL_WIDTH+1];
     // Precompute kernel values for x and y dimensions
     for( int y = y0; y <= y1; ++y ) {
         cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
@@ -242,7 +242,7 @@ __global__ void interpolation_kernel_2d(
     }
 
     // cache the kernel for x since it is reused across the y loop
-    float cached_kernel_x[MAX_KERNEL_WIDTH];
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
     // Precompute kernel values for x dimension
     for( int x = x0; x <= x1; ++x ) {
         cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
@@ -312,8 +312,8 @@ __global__ void interpolation_kernel_3d(
     c10::complex<float> accumulated_val(0.0f, 0.0f);
     
     // Cache the kernel value for y and x since they are reused across the z loop
-    float cached_kernel_x[MAX_KERNEL_WIDTH];
-    float cached_kernel_y[MAX_KERNEL_WIDTH];
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_y[MAX_KERNEL_WIDTH+1];
 
     // Precompute kernel values for x and y dimensions
     for( int y = y0; y <= y1; ++y ) {

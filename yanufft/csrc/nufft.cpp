@@ -185,7 +185,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 }
 
                 // Cache the kernel for x since it is reused across the y loop
-                float cached_kernel_x[MAX_KERNEL_WIDTH];
+                float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 for( int x = x0; x <= x1; ++x ) {
                     cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
@@ -256,8 +256,8 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 }
 
                 // cache the kernels for x and y since they are reused across the z loop
-                float cached_kernel_x[MAX_KERNEL_WIDTH];
-                float cached_kernel_y[MAX_KERNEL_WIDTH];
+                float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+                float cached_kernel_y[MAX_KERNEL_WIDTH+1];
                 for( int y = y0; y <= y1; ++y ) {
                     cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
@@ -383,7 +383,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 }
 
                 // Cache the kernel for x since it is reused across the y loop
-                float cached_kernel_x[MAX_KERNEL_WIDTH];
+                float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 for( int x = x0; x <= x1; ++x ) {
                     cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
@@ -473,8 +473,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 }
                 
                 // cache the kernels for x and y since they are reused across the z loop
-                float cached_kernel_x[MAX_KERNEL_WIDTH];
-                float cached_kernel_y[MAX_KERNEL_WIDTH];
+                float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+                float cached_kernel_y[MAX_KERNEL_WIDTH+1];
                 for( int y = y0; y <= y1; ++y ) {
                     cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
