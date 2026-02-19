@@ -20,6 +20,14 @@ namespace yanufft {
 #define M_PI 3.14159265358979323846
 #endif
 
+// Set a max width for cached kernels
+#define MAX_KERNEL_WIDTH 16
+
+// Helper for chop sign optimization
+__device__ __forceinline__ float get_chop_sign(int idx) {
+    return (idx & 1) ? -1.0f : 1.0f;
+}
+
 // Kaiser-Bessel kernel evaluation
 __host__ __device__ __forceinline__ float kaiser_bessel_kernel_1d(float x, float beta) {
     if (fabs(x) > 1) {
@@ -91,6 +99,15 @@ __global__ void gridding_kernel_2d(
  
     c10::complex<float> data_val = data[tid];
     
+    // Cache the kernel for x since it is reused across the y loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH];
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+
     //
     //  Add the point to the grid
     // 
@@ -99,15 +116,12 @@ __global__ void gridding_kernel_2d(
 
         float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
         if (chop){
-            wy *= ((float)(2 * (y % 2) - 1)); // Apply chop
+            wy *= get_chop_sign(y); // Apply chop
         }
         
         for( int x = x0; x <= x1; ++x ) {
             
-            float wx = wy * kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
-            if (chop){
-                wx *= ((float)(2 * (x % 2) - 1)); // Apply chop
-            }
+            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
             // ATOMIC ADD: Multiple threads might write to the same grid location
             atomicAdd(reinterpret_cast<float*>(&grid[y][x]), data_val.real() * wx);
@@ -152,6 +166,24 @@ __global__ void gridding_kernel_3d(
  
     c10::complex<float> data_val = data[tid];
     
+    // Cache the kernel value for y and x since they are reused across the z loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH];
+    float cached_kernel_y[MAX_KERNEL_WIDTH];
+    // Precompute kernel values for x and y dimensions
+    for( int y = y0; y <= y1; ++y ) {
+        cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        if(chop) {
+            cached_kernel_y[y - y0] *= get_chop_sign(y); // Apply chop
+        }
+    }
+
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] =  kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+
     //
     //  Add the point to the grid
     // 
@@ -159,21 +191,15 @@ __global__ void gridding_kernel_3d(
     for( int z = z0; z <= z1; ++z ) {
         float wz = kernel_norm * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
         if (chop){
-            wz *= ((float)(2 * (z % 2) - 1)); // Apply chop
+            wz *= get_chop_sign(z); // Apply chop
         }
 
         for( int y = y0; y <= y1; ++y ) {
-            float wy = wz * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
-            if (chop){
-                wy *= ((float)(2 * (y % 2) - 1)); // Apply chop
-            }
+            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
             
             for( int x = x0; x <= x1; ++x ) {
                 
-                float wx = wy * kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
-                if (chop){
-                    wx *= ((float)(2 * (x % 2) - 1)); // Apply chop
-                }
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
                 // ATOMIC ADD: Multiple threads might write to the same grid location
                 atomicAdd(reinterpret_cast<float*>(&grid[z][y][x]), data_val.real() * wx);
@@ -214,7 +240,17 @@ __global__ void interpolation_kernel_2d(
         data[tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
         return; // Out of bounds, skip this thread
     }
-     
+
+    // cache the kernel for x since it is reused across the y loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH];
+    // Precompute kernel values for x dimension
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+    
     //
     //  Gather data from the grid
     // 
@@ -224,16 +260,11 @@ __global__ void interpolation_kernel_2d(
     for( int y = y0; y <= y1; ++y ) {
         float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
         if(chop) {
-            wy *= ((float)(2 * (y % 2) - 1)); // Apply chop
+            wy *= get_chop_sign(y); // Apply chop
         }
     
         for( int x = x0; x <= x1; ++x ) {
-            
-            float wx = wy * kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
-            if(chop) {
-                wx *= ((float)(2 * (x % 2) - 1)); // Apply chop
-            }
-
+            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
             accumulated_val += grid[y][x] * wx;
         }
     }
@@ -279,28 +310,41 @@ __global__ void interpolation_kernel_3d(
     //  Gather data from the grid
     // 
     c10::complex<float> accumulated_val(0.0f, 0.0f);
+    
+    // Cache the kernel value for y and x since they are reused across the z loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH];
+    float cached_kernel_y[MAX_KERNEL_WIDTH];
+
+    // Precompute kernel values for x and y dimensions
+    for( int y = y0; y <= y1; ++y ) {
+        cached_kernel_y[y - y0] =  kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        if(chop) {
+            cached_kernel_y[y - y0] *= get_chop_sign(y); // Apply chop
+        }
+    }
+
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
 
     #pragma unroll
     for( int z = z0; z <= z1; ++z ) {
         
         float wz = kernel_norm * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
         if(chop) {  
-            wz *= ((float)(2 * (z % 2) - 1)); // Apply chop
+            wz *= get_chop_sign(z); // Apply chop
         }
 
         for( int y = y0; y <= y1; ++y ) {
 
-            float wy = wz * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
-            if(chop) {
-                wy *= ((float)(2 * (y % 2) - 1)); // Apply chop
-            }
-        
+            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
+
             for( int x = x0; x <= x1; ++x ) {
                 
-                float wx = wy * kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
-                if(chop) {
-                    wx *= ((float)(2 * (x % 2) - 1)); // Apply chop
-                }
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
                 accumulated_val += grid[z][y][x] * wx;
             }
@@ -317,6 +361,9 @@ at::Tensor nufft_gridding_cuda(
     double width,
     double beta,
     bool chop) {
+    
+    // Check Kernel width
+    TORCH_CHECK(width > 0 && width <= MAX_KERNEL_WIDTH, "Kernel width must be between 0 and " + std::to_string(MAX_KERNEL_WIDTH));
 
     // Check input
     TORCH_CHECK(kdata.device().is_cuda(), "NUFFT::Gridding Only GPU tensors supported - kdata is not on GPU");
@@ -577,6 +624,9 @@ at::Tensor nufft_interpolation_cuda(
     double width,
     double beta,
     bool chop) {
+    
+    // Check Kernel width
+    TORCH_CHECK(width > 0 && width <= MAX_KERNEL_WIDTH, "Kernel width must be between 0 and " + std::to_string(MAX_KERNEL_WIDTH));
     
     // Check input
     TORCH_CHECK(grid.device().is_cuda(), "Only GPU tensors supported");

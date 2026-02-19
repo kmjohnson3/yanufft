@@ -6,6 +6,9 @@
 #include <omp.h>
 #include <vector>
 
+#ifndef MAX_KERNEL_WIDTH
+#define MAX_KERNEL_WIDTH 16
+#endif 
 
 extern "C" {
   /* Creates a dummy empty _C module that can be imported from Python.
@@ -113,6 +116,9 @@ public:
 ///
 at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width, double beta, bool chop) {
     
+    // Check width
+    TORCH_CHECK(width > 0 && width <= MAX_KERNEL_WIDTH, "Kernel width must be between 0 and " + std::to_string(MAX_KERNEL_WIDTH));
+
     // Check input
     TORCH_CHECK(input.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(input.dtype() == torch::kComplexFloat, "Only complex float32 tensors supported");
@@ -178,6 +184,15 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     continue;
                 }
 
+                // Cache the kernel for x since it is reused across the y loop
+                float cached_kernel_x[MAX_KERNEL_WIDTH];
+                for( int x = x0; x <= x1; ++x ) {
+                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    if(chop) {
+                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                    }
+                }
+
                 for(auto y = y0; y<= y1; ++y){
                     float wy = kernel_norm * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
                     if( chop ){
@@ -185,11 +200,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     }
 
                     for(auto x = x0; x<= x1; ++x){
-                        float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
-                        if( chop ){
-                            w *= ((float)(2 * (x % 2) - 1));
-                        }
-
+                        float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                         kdataA[idx] += w * inputA[y][x];
                         
                     } // x-kernel
@@ -244,6 +255,23 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     continue;
                 }
 
+                // cache the kernels for x and y since they are reused across the z loop
+                float cached_kernel_x[MAX_KERNEL_WIDTH];
+                float cached_kernel_y[MAX_KERNEL_WIDTH];
+                for( int y = y0; y <= y1; ++y ) {
+                    cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
+                    if(chop) {
+                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
+                    }
+                }
+
+                for( int x = x0; x <= x1; ++x ) {
+                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    if(chop) {
+                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                    }
+                }
+
                 for(auto z = z0; z <= z1; ++z){
                     float wz = kernel_norm * kernel->kernel(( (float)z - kz) / (half_width_z), param_z);
                     if( chop ){
@@ -251,17 +279,10 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     }
 
                     for(auto y = y0; y<= y1; ++y){
-                        float wy = wz * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
-                        if( chop ){
-                            wy *= ((float)(2 * (y % 2) - 1));
-                        }
+                        float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
 
                         for(auto x = x0; x<= x1; ++x){
-                            float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
-                            if( chop ){
-                                w *= ((float)(2 * (x % 2) - 1));
-                            }
-
+                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                             kdataA[idx] += w * inputA[z][y][x];
                             
                         } // x-kernel
@@ -290,7 +311,10 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
 /// @return input  Image tensor, expected to be a 3D tensor of complex64 values.
 ///
 at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, double width, double beta, bool chop) {
-        
+    
+    // Check width 
+    TORCH_CHECK(width > 0 && width <= MAX_KERNEL_WIDTH, "Kernel width must be between 0 and " + std::to_string(MAX_KERNEL_WIDTH));
+
     // Check input
     TORCH_CHECK(kdata.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(kdata.dtype() == torch::kComplexFloat, "Only complex float64 tensors supported");
@@ -358,6 +382,15 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                     continue;
                 }
 
+                // Cache the kernel for x since it is reused across the y loop
+                float cached_kernel_x[MAX_KERNEL_WIDTH];
+                for( int x = x0; x <= x1; ++x ) {
+                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    if(chop) {
+                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                    }
+                }
+
                 for(auto y = y0; y<= y1; ++y){
                     float wy = kernel_norm * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
                     if (chop){
@@ -365,10 +398,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                     }
 
                     for(auto x = x0; x<= x1; ++x){
-                        float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
-                        if (chop){
-                            w *= ((float)(2 * (x % 2) - 1));
-                        }
+                        float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                         
                         // Grab weighted data point
                         c10::complex<float> weighted_value = w * kdataA[idx];
@@ -441,6 +471,23 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
                     continue;
                 }
+                
+                // cache the kernels for x and y since they are reused across the z loop
+                float cached_kernel_x[MAX_KERNEL_WIDTH];
+                float cached_kernel_y[MAX_KERNEL_WIDTH];
+                for( int y = y0; y <= y1; ++y ) {
+                    cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
+                    if(chop) {
+                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
+                    }
+                }
+
+                for( int x = x0; x <= x1; ++x ) {
+                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    if(chop) {
+                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                    }
+                }
 
                 for(auto z = z0; z <= z1; ++z){
                     float wz = kernel_norm*kernel->kernel(((float)z - kz) / (half_width_z), param_z);
@@ -449,16 +496,10 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                     }
 
                     for(auto y = y0; y<= y1; ++y){
-                        float wy = wz * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
-                        if (chop){
-                            wy *= ((float)(2 * (y % 2) - 1));
-                        }
+                        float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y 
 
                         for(auto x = x0; x<= x1; ++x){
-                            float w = wy * kernel->kernel(((float)x - kx) / (half_width_x), param_x);
-                            if (chop){
-                                w *= ((float)(2 * (x % 2) - 1));
-                            }
+                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                             
                             // Grab weighted data point
                             c10::complex<float> weighted_value = w * kdataA[idx];
