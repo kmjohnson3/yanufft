@@ -21,6 +21,13 @@ __all__ = [
     "nufft_interpolation"
 ]
 
+def apodize_compiled(input: Tensor, width: float, beta: float, oversamp: float, chop: bool, scale: float=1.0):
+
+    if( input.dtype == torch.complex64 or input.dtype == torch.complex128):
+        # Call the C++ or CUDA backend for gridding
+        return torch.ops.yanufft.apodize.default(input, width, beta, oversamp, chop, scale)
+    else:
+        raise TypeError("Unsupported input type. Expected complex tensors.")
 
 def nufft_gridding(input: Tensor, coord: Tensor, os_shape: Tensor, width: float, beta: float, chop: bool) -> Tensor:
 
@@ -171,10 +178,12 @@ def nufft(input, coord, oversamp=1.25, width=4):
     output = input.clone()
 
     # Apodize
-    _apodize(output, ndim, oversamp, width, beta, True)
+    #_apodize(output, ndim, oversamp, width, beta, True)
+    scale = 1./torch.prod(torch.tensor(input.shape[-ndim:])) ** 0.5
+    apodize_compiled(output, width, beta, oversamp, True, scale)
 
     # Zero-pad
-    output /= torch.prod(torch.tensor(input.shape[-ndim:])) ** 0.5
+    #output /= torch.prod(torch.tensor(input.shape[-ndim:])) ** 0.5
     output = _zeropad(output, os_shape, ndim)
 
     # FFT
@@ -359,6 +368,7 @@ def _crop2(input, target_shape):
 
     return cropped_tensor
 
+
 def estimate_shape(coord):
     """Estimate array shape from coordinates.
 
@@ -423,10 +433,12 @@ def nufft_adjoint(input, coord, oshape=None, oversamp=1.25, width=4):
 
     # Crop
     output = _crop(output, oshape, ndim)
-    output *= torch.prod(torch.tensor(os_shape[-ndim:])) / torch.prod(torch.tensor(oshape[-ndim:])) ** 0.5
+    #output *= torch.prod(torch.tensor(os_shape[-ndim:])) / torch.prod(torch.tensor(oshape[-ndim:])) ** 0.5
+    output_scale = torch.prod(torch.tensor(os_shape[-ndim:])) / torch.prod(torch.tensor(oshape[-ndim:])) ** 0.5
 
     # Apodize
-    _apodize(output, ndim, oversamp, width, beta, True)
+    #_apodize(output, ndim, oversamp, width, beta, True)
+    apodize_compiled(output, width, beta, oversamp, True, output_scale)
 
     return output
 
@@ -446,8 +458,7 @@ def _scale_coord(coord, shape, oversamp):
 def _get_oversamp_shape(shape, ndim, oversamp):
     return list(shape)[:-ndim] + [math.ceil(oversamp * i) for i in shape[-ndim:]]
 
-
-def _apodize(input, ndim, oversamp, width, beta, chop=False):
+def _apodize(input, ndim, oversamp, width, beta, chop=False, scale=1.0):
     
     output = input
     for a in range(-ndim, 0):
@@ -461,13 +472,18 @@ def _apodize(input, ndim, oversamp, width, beta, chop=False):
         ) ** 0.5
         apod /= torch.sinh(apod)
 
+
         if chop:
             apod[::2] *= -1
+
+        # Put scale in the apodization if this first pass
+        if a == -ndim: 
+            apod *= scale
 
         ## Kernel is normalized to 1 in gridding/interpolation
         #apod /= apod.abs().max()
 
-        output *= apod.reshape([i] + [1] * (-a - 1))
+        output *= apod.reshape([i] + [1] * (-a - 1)) 
 
     return output
 
@@ -557,7 +573,11 @@ class NUFFT(torch.autograd.Function):
         ctx.im_shape = im.shape
 
         # Create the operator
-        A = Nufft_op3D(im.shape, coord)
+        Ndim = coord.shape[-1]
+        if Ndim == 2:
+            A = Nufft_op2D(im.shape, coord)
+        else:
+            A = Nufft_op3D(im.shape, coord)
 
         # Apply forward NUFFT
         output = A.forward(im)
@@ -573,7 +593,11 @@ class NUFFT(torch.autograd.Function):
         coord, im = ctx.saved_tensors
 
         # Create the operator
-        A = Nufft_op3D(ctx.im_shape[1:], coord)
+        Ndim = coord.shape[-1]
+        if Ndim == 2:
+            A = Nufft_op2D(ctx.im_shape[1:], coord)
+        else:
+            A = Nufft_op3D(ctx.im_shape[1:], coord)
 
         # Gradient coordinates
         grad_input = A.backward_forward(im, grad_output)
@@ -591,7 +615,11 @@ class NUFFTadjoint(torch.autograd.Function):
         ctx.im_shape = im_shape
 
         # NUFFT Operators
-        A = Nufft_op3D(im_shape, coord)
+        Ndim = coord.shape[-1]
+        if Ndim == 2:
+            A = Nufft_op2D(im_shape, coord)
+        else:
+            A = Nufft_op3D(im_shape, coord)
 
         # Adjoint NUFFT
         output = A.adjoint(y)
@@ -606,7 +634,11 @@ class NUFFTadjoint(torch.autograd.Function):
         coord, y = ctx.saved_tensors
 
         # NUFFT Operators
-        A = Nufft_op3D(ctx.im_shape, coord)
+        Ndim = coord.shape[-1]
+        if Ndim == 2:
+            A = Nufft_op2D(ctx.im_shape, coord)
+        else:
+            A = Nufft_op3D(ctx.im_shape, coord)
 
         # Gradient of coordinates        
         grad_input = A.backward_adjoint(y, grad_output)      # (klength, 2)
@@ -710,9 +742,9 @@ class Sense_op3D():
         self.coord = coord
 
         # Shape of image 
-        self.nx = smaps.shape[1]
-        self.ny = smaps.shape[2]
-        self.nz = smaps.shape[3]
+        self.nz = smaps.shape[-3]
+        self.ny = smaps.shape[-2]
+        self.nx = smaps.shape[-1]
 
         # Get Image shape
         self.image_shape = smaps.shape[1:]
@@ -804,8 +836,8 @@ class Sense_op2D():
         self.coord = coord
 
         # Shape of image 
-        self.nx = smaps.shape[1]
-        self.ny = smaps.shape[2]
+        self.ny = smaps.shape[-2]
+        self.nx = smaps.shape[-1]
         
         # Get Image shape
         self.image_shape = smaps.shape[1:]
@@ -888,9 +920,9 @@ class Nufft_op3D():
         self.coord = coord
 
         # Shape of image 
-        self.nx = image_shape[0]
+        self.nz = image_shape[0]
         self.ny = image_shape[1]
-        self.nz = image_shape[2]
+        self.nx = image_shape[2]
 
         # Get Image shape
         self.image_shape = image_shape
@@ -971,4 +1003,86 @@ class Nufft_op3D():
 
         return grad
 
+
+class Nufft_op2D():
+    def __init__(self, image_shape: Tensor, coord: Tensor):
+        self.torch_dtype = torch.float32
+        self.torch_cpxdtype = torch.complex64
+
+        self.coord = coord
+
+        # Shape of image 
+        self.ny = image_shape[0]
+        self.nx = image_shape[1]
+
+        # Get Image shape
+        self.image_shape = image_shape
+
+        # Get grid array coordinates if coord requires gradient
+        if coord.requires_grad:
+            # Coordinates
+            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=coord.device) - self.nx / 2.
+            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=coord.device) - self.ny / 2.
+            self.XX, self.XY= torch.meshgrid(self.xx, self.xy, indexing='ij')
+
+    def forward(self, im: Tensor) -> Tensor:
+        
+        # Get kspace for each coil/encode/batch
+        y = []
+        for coil in range(im.shape[0]):
+            y.append(nufft(im[coil], self.coord))
+        y = torch.stack(y, dim=0)
+        
+        return y
+
+    def adjoint(self, y: Tensor)-> Tensor:
+
+        # Create adjoint image for each coil
+        im = []
+        for coil in range(y.shape[0]):
+            im.append(nufft_adjoint(y[coil], self.coord, oshape=self.image_shape))
+        im = torch.stack(im, dim=0)
+
+        return im
+
+    def backward_forward(self, im, g):
+        
+        if self.coord.requires_grad is False:
+            return None
+        
+        else:
+            # Gradient with respect to the coordinates
+            grad = torch.zeros(self.coord.shape, dtype=self.torch_dtype, device=im.device)
+            vec_fx = torch.mul(self.XX, im)
+            vec_fy = torch.mul(self.XY, im)
+
+            # print(f'backward_forward: vec_fx shape {vec_fx.shape}')     # torch.Size([256, 256, 256])
+
+            # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method.
+            # The results are the same.
+            xrd = self.forward(vec_fx)
+            grad[:, 0] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            xrd = self.forward(vec_fy)
+            grad[:, 1] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+
+        return grad
+
+    def backward_adjoint(self, y, g):
+        
+        if self.coord.requires_grad is False:
+            return None
+        else:
+            # Gradient with respect to the coordinates
+            grad = torch.zeros(self.coord.shape, dtype=self.torch_dtype, device=y.device)
+            
+            # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method
+            vecx_grad_output = torch.mul(self.XX, g)
+            tmp = self.forward(vecx_grad_output)
+            grad[:, 0] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            
+            vecy_grad_output = torch.mul(self.XY, g)
+            tmp = self.forward(vecy_grad_output)
+            grad[:, 1] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+
+        return grad
 

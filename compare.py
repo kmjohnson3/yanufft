@@ -1,6 +1,5 @@
 import torch
 import yanufft
-import math
 
 if __name__ == "__main__":
 
@@ -11,7 +10,11 @@ if __name__ == "__main__":
     N = 256
     Ncoils = 1
 
-    for ndim in [2,3]:
+    # Benchmarking for rough comparisons
+    start_event = torch.cuda.Event(enable_timing=True)
+    end_event = torch.cuda.Event(enable_timing=True)
+
+    for ndim in [3,2]:
 
         if ndim == 3:
             image = torch.zeros((N,N,N)).to(torch.complex64)
@@ -50,7 +53,7 @@ if __name__ == "__main__":
             # 2D Radial coordinates
             kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
 
-            n_points = N * 2
+            n_points = N * 4
             angles = torch.linspace(0, 2.0*torch.pi, n_points)
             direction = torch.stack((torch.cos(angles), torch.sin(angles)), dim=1)
 
@@ -91,8 +94,17 @@ if __name__ == "__main__":
             dcf = dcf.to(torch_device)
 
             # YANUFFT Results
+            start_event.record()
             kdata = yanufft.ops.SENSE.apply(coord, image, smaps)
+            end_event.record()
+            torch.cuda.synchronize()  # Ensure all operations are complete before measuring time
+            time_yanufft_SENSE = start_event.elapsed_time(end_event)  # Time in milliseconds
+
+            start_event.record()
             out_image = yanufft.ops.SENSEadjoint.apply(coord, kdata * dcf, smaps)
+            end_event.record()
+            torch.cuda.synchronize()  # Ensure all operations are complete before measuring time
+            time_yanufft_SENSE_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds
 
             import sigpy as sp
             import sigpy.mri as mri
@@ -102,11 +114,21 @@ if __name__ == "__main__":
             coord_sp = sp.from_pytorch(coord)
             dcf_sp = sp.from_pytorch(dcf)
 
-            sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=1)
+            coil_batch_size = 1 if ndim == 3 else Ncoils
+            sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=coil_batch_size)
             sense_adjoint = sense_op.H
 
+            start_event.record()
             kdata_sigpy = sense_op.apply(image_sp)
+            end_event.record()
+            torch.cuda.synchronize()  # Ensure all operations are complete before measuring time
+            time_sigpy_SENSE = start_event.elapsed_time(end_event)  # Time in milliseconds
+
+            start_event.record()
             out_image_sigpy = sense_adjoint.apply(kdata_sigpy)
+            end_event.record()
+            torch.cuda.synchronize()  # Ensure all operations are complete before measuring time
+            time_sigpy_SENSE_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds
 
             # Get the error
             kdata_sigpy = torch.tensor(sp.to_device(kdata_sigpy, sp.Device(sp.cpu_device))).to(device)
@@ -114,20 +136,22 @@ if __name__ == "__main__":
 
             print(f'--- {ndim}D ---')
             print(f"Device: {device}")
-            print(f'YANUFFT {torch.mean(torch.abs(kdata))} {torch.max(torch.abs(kdata))}')
-            print(f'YANUFFT Adjoint {torch.mean(torch.abs(out_image))} {torch.max(torch.abs(out_image))}')
-
-            print(f'SigPy NUFFT {torch.mean(torch.abs(kdata_sigpy))} {torch.max(torch.abs(kdata_sigpy))}')
-            print(f'SigPy NUFFT Adjoint {torch.mean(torch.abs(out_image_sigpy))} {torch.max(torch.abs(out_image_sigpy))}')
+            print(f'\tYANUFFT SENSE                      {torch.mean(torch.abs(kdata))} {torch.max(torch.abs(kdata))}')
+            print(f'\tSigPy SENSE                        {torch.mean(torch.abs(kdata_sigpy))} {torch.max(torch.abs(kdata_sigpy))}')
+            print(f'\tYANUFFT SENSE Time:                {time_yanufft_SENSE} ms')
+            print(f'\tSigPy SENSE Time:                  {time_sigpy_SENSE} ms')
+            print('\n')
+            print(f'\tYANUFFT SENSE Adjoint              {torch.mean(torch.abs(out_image))} {torch.max(torch.abs(out_image))}')
+            print(f'\tSigPy SENSE Adjoint                {torch.mean(torch.abs(out_image_sigpy))} {torch.max(torch.abs(out_image_sigpy))}')
+            print(f'\tYANUFFT SENSE Adjoint Time:        {time_yanufft_SENSE_adjoint} ms')
+            print(f'\tSigPy SENSE Adjoint Time:          {time_sigpy_SENSE_adjoint} ms')
 
             print('Ratios:')
-            print(f'YANUFFT/SigPy NUFFT: {torch.mean(torch.abs(kdata)) / torch.mean(torch.abs(kdata_sigpy))}')
-            print(f'YANUFFT/SigPy NUFFT Adjoint: {torch.mean(torch.abs(out_image)) / torch.mean(torch.abs(out_image_sigpy))}')
+            print(f'\tYANUFFT/SigPy SENSE:               {torch.mean(torch.abs(kdata)) / torch.mean(torch.abs(kdata_sigpy))}')
+            print(f'\tYANUFFT/SigPy SENSE Adjoint:       {torch.mean(torch.abs(out_image)) / torch.mean(torch.abs(out_image_sigpy))}')
 
             print('Errors:')
-            print(f'YANUFFT/SigPy NUFFT Error: {torch.mean(torch.abs(kdata - kdata_sigpy))/ torch.mean(torch.abs(kdata_sigpy))}')
-            print(f'YANUFFT/SigPy NUFFT Adjoint Error: {torch.mean(torch.abs(out_image - out_image_sigpy))/ torch.mean(torch.abs(out_image_sigpy))}')
-            print('---')
+            print(f'\tYANUFFT/SigPy SENSE Error:         {torch.mean(torch.abs(kdata - kdata_sigpy))/ torch.mean(torch.abs(kdata_sigpy))}')
+            print(f'\tYANUFFT/SigPy SENSE Adjoint Error: {torch.mean(torch.abs(out_image - out_image_sigpy))/ torch.mean(torch.abs(out_image_sigpy))}')
+            print('---------------\n\n')
 
-
-# %%
