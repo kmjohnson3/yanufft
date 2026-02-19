@@ -21,7 +21,9 @@ namespace yanufft {
 #endif
 
 // Set a max width for cached kernels
+#ifndef MAX_KERNEL_WIDTH
 #define MAX_KERNEL_WIDTH 16
+#endif 
 
 // Helper for chop sign optimization
 __device__ __forceinline__ float get_chop_sign(int idx) {

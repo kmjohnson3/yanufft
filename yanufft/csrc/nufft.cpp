@@ -6,6 +6,7 @@
 #include <omp.h>
 #include <vector>
 
+// Set a max width for cached kernels
 #ifndef MAX_KERNEL_WIDTH
 #define MAX_KERNEL_WIDTH 16
 #endif 
@@ -31,78 +32,43 @@ extern "C" {
 
 namespace yanufft {
 
-class KspaceKernel {
-public:
-    virtual float kernel(float, float) {
-        return 0.0;
+
+ float kaiser_bessel_kernel_1d(float x, float beta) {
+    if (fabs(x) > 1) {
+        return 0.0f;
     }
-};
 
-
-class SplineKspaceKernel : public KspaceKernel {
-public:
-    float kernel(float x, float order) override {
-
-        if( fabs(x) > 1){
-            return 0.0;
-        }
-
-        if(order==0){
-            return(1.0);
-        }else if(order == 1){
-            return(1.0 - fabs(x));
-        }else if(order == 2){
-            if(fabs(x) > (1.0/3.0)){
-                return(9.0 / 8.0 * powf(1.0 - fabs(x), 2.0));
-            }else{
-                return(3.0 / 4.0 * (1.0 - 3.0 * x*x));
-            }
-        }//order
-        return 0.0;
-    }//kernel
+    x = beta * sqrtf(1 - x * x);
+    auto t = x / 3.75;
     
-}; //class
+    if (x < 3.75f) {
+        t = t * t;
+        return 1.0f + 
+                    t*(3.5156229f +
+                    t*(3.0899424f + 
+                    t*(1.2067492f + 
+                    t*(0.2659732f + 
+                    t*(0.0360768f + 
+                    t*0.0045813f)))));
+    } else {
+        float invT = 1.0f / t;
 
+        // Evaluate the polynomial using Horner's Method: 
+        // a + u(b + u(c + ...))
+        float poly = 0.00392377f;           // t^-8
+        poly = -0.01647633f + invT * poly;  // t^-7
+        poly =  0.02635537f + invT * poly;  // t^-6
+        poly = -0.02057706f + invT * poly;  // t^-5
+        poly =  0.00916281f + invT * poly;  // t^-4
+        poly = -0.00157565f + invT * poly;  // t^-3
+        poly =  0.00225319f + invT * poly;  // t^-2
+        poly =  0.01328592f + invT * poly;  // t^-1
+        poly =  0.39894228f + invT * poly;  // t^0
 
-class KBKspaceKernel : public KspaceKernel {
-public:
-    float kernel(float x, float beta) override {
-        if (fabs(x) > 1) {
-            return 0.0f;
-        }
-
-        x = beta * sqrtf(1 - x * x);
-        auto t = x / 3.75;
-        
-        if (x < 3.75f) {
-            t = t * t;
-            return 1.0f + 
-                        t*(3.5156229f +
-                        t*(3.0899424f + 
-                        t*(1.2067492f + 
-                        t*(0.2659732f + 
-                        t*(0.0360768f + 
-                        t*0.0045813f)))));
-        } else {
-            float invT = 1.0f / t;
-
-            // Evaluate the polynomial using Horner's Method: 
-            // a + u(b + u(c + ...))
-            float poly = 0.00392377f;           // t^-8
-            poly = -0.01647633f + invT * poly;  // t^-7
-            poly =  0.02635537f + invT * poly;  // t^-6
-            poly = -0.02057706f + invT * poly;  // t^-5
-            poly =  0.00916281f + invT * poly;  // t^-4
-            poly = -0.00157565f + invT * poly;  // t^-3
-            poly =  0.00225319f + invT * poly;  // t^-2
-            poly =  0.01328592f + invT * poly;  // t^-1
-            poly =  0.39894228f + invT * poly;  // t^0
-
-            float result = (1.0f / sqrtf(x)) * expf(x) * poly;
-            return result;
-        }
+        float result = (1.0f / sqrtf(x)) * expf(x) * poly;
+        return result;
     }
-};
+}
 
 
 /// Forward NUFFT with Image to K-space operator.
@@ -142,8 +108,6 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
     at::Tensor kdata = torch::zeros( {Npts}, options);
     auto kdataA = kdata.accessor<c10::complex<float>, 1>();
 
-    // grab the correct kernel
-    KspaceKernel* kernel = new KBKspaceKernel();
 
     switch(Ndim){
         case(2):{
@@ -187,14 +151,14 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 // Cache the kernel for x since it is reused across the y loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 for( int x = x0; x <= x1; ++x ) {
-                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
                         cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
                     }
                 }
 
                 for(auto y = y0; y<= y1; ++y){
-                    float wy = kernel_norm * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
+                    float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
                     if( chop ){
                         wy *= ((float)(2 * (y % 2) - 1));
                     }
@@ -259,21 +223,21 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
                 for( int y = y0; y <= y1; ++y ) {
-                    cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
+                    cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
                         cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
                     }
                 }
 
                 for( int x = x0; x <= x1; ++x ) {
-                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
                         cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
                     }
                 }
 
                 for(auto z = z0; z <= z1; ++z){
-                    float wz = kernel_norm * kernel->kernel(( (float)z - kz) / (half_width_z), param_z);
+                    float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
                     if( chop ){
                         wz *= ((float)(2 * (z % 2) - 1));
                     }
@@ -350,9 +314,6 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
             at::Tensor grid = torch::zeros( {ny, nx}, options);
             auto gridA = grid.accessor<c10::complex<float>, 2>();
 
-            // grab the correct kernel
-            KspaceKernel* kernel = new KBKspaceKernel();
-
             // Set kernel parameters
             float half_width_x = width / 2.0;
             float half_width_y = width / 2.0;
@@ -385,14 +346,14 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 // Cache the kernel for x since it is reused across the y loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 for( int x = x0; x <= x1; ++x ) {
-                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
                         cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
                     }
                 }
 
                 for(auto y = y0; y<= y1; ++y){
-                    float wy = kernel_norm * kernel->kernel(((float)y - ky) / (half_width_y), param_y);
+                    float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
                     if (chop){
                         wy *= ((float)(2 * (y % 2) - 1));
                     }
@@ -435,9 +396,6 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
             at::Tensor grid = torch::zeros( {nz, ny, nx}, options);
             auto gridA = grid.accessor<c10::complex<float>, 3>();
 
-            // grab the correct kernel
-            KspaceKernel* kernel = new KBKspaceKernel();
-
             // Set kernel parameters
             float half_width_x = width / 2.0;
             float half_width_y = width / 2.0;
@@ -476,21 +434,21 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
                 for( int y = y0; y <= y1; ++y ) {
-                    cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
+                    cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
                         cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
                     }
                 }
 
                 for( int x = x0; x <= x1; ++x ) {
-                    cached_kernel_x[x - x0] = kernel->kernel(((float)x - kx) / half_width_x, param_x);
+                    cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
                         cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
                     }
                 }
 
                 for(auto z = z0; z <= z1; ++z){
-                    float wz = kernel_norm*kernel->kernel(((float)z - kz) / (half_width_z), param_z);
+                    float wz = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / (half_width_z), param_z);
                     if (chop){
                         wz *= ((float)(2 * (z % 2) - 1));
                     }
