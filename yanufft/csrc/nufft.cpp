@@ -256,8 +256,10 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 }
 
                 // cache the kernels for x and y since they are reused across the z loop
-                float cached_kernel_x[MAX_KERNEL_WIDTH];
-                float cached_kernel_y[MAX_KERNEL_WIDTH];
+                // Arrays are sized to MAX_KERNEL_WIDTH + 1 to safely cover the inclusive range [x0, x1] / [y0, y1]
+                // which can contain up to width + 1 points due to ceil/floor bounds.
+                float cached_kernel_x[MAX_KERNEL_WIDTH + 1];
+                float cached_kernel_y[MAX_KERNEL_WIDTH + 1];
                 for( int y = y0; y <= y1; ++y ) {
                     cached_kernel_y[y - y0] = kernel->kernel(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
