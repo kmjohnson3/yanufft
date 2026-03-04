@@ -1,0 +1,12 @@
+# OS/editors
+.vscode
+
+# Profiling 
+*.json
+
+# Build Info
+__pycache__/
+yanufft.egg-info/
+yanufft/_C.abi3.so
+yanufft/__pycache__/
+build/
