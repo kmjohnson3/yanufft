@@ -20,6 +20,16 @@ namespace yanufft {
 #define M_PI 3.14159265358979323846
 #endif
 
+// Set a max width for cached kernels
+#ifndef MAX_KERNEL_WIDTH
+#define MAX_KERNEL_WIDTH 16
+#endif 
+
+// Helper for chop sign optimization
+__device__ __forceinline__ float get_chop_sign(int idx) {
+    return (idx & 1) ? -1.0f : 1.0f;
+}
+
 // Kaiser-Bessel kernel evaluation
 __host__ __device__ __forceinline__ float kaiser_bessel_kernel_1d(float x, float beta) {
     if (fabs(x) > 1) {
@@ -31,43 +41,107 @@ __host__ __device__ __forceinline__ float kaiser_bessel_kernel_1d(float x, float
     
     if (x < 3.75f) {
         t = t * t;
-        return (
-            1
-            + 3.5156229 * t
-            + 3.0899424 * t * t
-            + 1.2067492 * t * t * t
-            + 0.2659732 * t * t * t * t
-            + 0.0360768 * t * t * t * t * t
-            + 0.0045813 * t * t * t * t * t * t
-        );
+        return 1.0f + 
+                    t*(3.5156229f +
+                    t*(3.0899424f + 
+                    t*(1.2067492f + 
+                    t*(0.2659732f + 
+                    t*(0.0360768f + 
+                    t*0.0045813f)))));
     } else {
-        return (
-            powf(x, -0.5)
-            * expf(x)
-            * (
-                0.39894228
-                + 0.01328592 * powf(t, -1)
-                + 0.00225319 * powf(t, -2)
-                - 0.00157565 * powf(t, -3)
-                + 0.00916281 * powf(t, -4)
-                - 0.02057706 * powf(t, -5)
-                + 0.02635537 * powf(t, -6)
-                - 0.01647633 * powf(t, -7)
-                + 0.00392377 * powf(t, -8)
-            )
-        );
+        float invT = 1.0f / t;
+
+        // Evaluate the polynomial using Horner's Method: 
+        // a + u(b + u(c + ...))
+        float poly = 0.00392377f;           // t^-8
+        poly = -0.01647633f + invT * poly;  // t^-7
+        poly =  0.02635537f + invT * poly;  // t^-6
+        poly = -0.02057706f + invT * poly;  // t^-5
+        poly =  0.00916281f + invT * poly;  // t^-4
+        poly = -0.00157565f + invT * poly;  // t^-3
+        poly =  0.00225319f + invT * poly;  // t^-2
+        poly =  0.01328592f + invT * poly;  // t^-1
+        poly =  0.39894228f + invT * poly;  // t^0
+
+        float result = (1.0f / sqrtf(x)) * expf(x) * poly;
+        return result;
     }
 }
 
 
 // Gridding Kernel: Spreads non-uniform data to a uniform oversampled grid
+template<bool chop>
+__global__ void gridding_kernel_2d(
+    const torch::PackedTensorAccessor32<float, 2, torch::RestrictPtrTraits> k_coords,
+    const torch::PackedTensorAccessor32<c10::complex<float>, 1, torch::RestrictPtrTraits> data,
+    torch::PackedTensorAccessor32<c10::complex<float>, 2, torch::RestrictPtrTraits> grid,
+    const int N_k, const int Nx, const int Ny, 
+    const float half_width_x, const float half_width_y, 
+    const float beta, const float kernel_norm) {
+
+    // Get the point
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= N_k) return;
+
+    // K-space coordinates
+    float ky = k_coords[tid][0];
+    float kx = k_coords[tid][1];
+
+    // Starting point in the oversampled grid
+    int x0 = static_cast<int>(ceilf(kx - half_width_x));
+    int y0 = static_cast<int>(ceilf(ky - half_width_y));
+    
+    // Stoping point in the oversampled grid
+    int x1 = static_cast<int>(floorf(kx + half_width_x));
+    int y1 = static_cast<int>(floorf(ky + half_width_y));
+
+    if( x0 < 0 || y0 < 0 || x1 >= Nx || y1 >= Ny ) {
+        return; // Out of bounds, skip this thread
+    }
+ 
+    c10::complex<float> data_val = data[tid];
+    
+    // Cache the kernel for x since it is reused across the y loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+
+    //
+    //  Add the point to the grid
+    // 
+    #pragma unroll
+    for( int y = y0; y <= y1; ++y ) {
+
+        float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        if (chop){
+            wy *= get_chop_sign(y); // Apply chop
+        }
+        
+        for( int x = x0; x <= x1; ++x ) {
+            
+            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+
+            // ATOMIC ADD: Multiple threads might write to the same grid location
+            atomicAdd(reinterpret_cast<float*>(&grid[y][x]), data_val.real() * wx);
+            atomicAdd(reinterpret_cast<float*>(&grid[y][x]) + 1, data_val.imag() * wx);
+        }
+    }
+    
+}
+
+// Gridding Kernel: Spreads non-uniform data to a uniform oversampled grid
+template<bool chop>
 __global__ void gridding_kernel_3d(
     const torch::PackedTensorAccessor32<float, 2, torch::RestrictPtrTraits> k_coords,
     const torch::PackedTensorAccessor32<c10::complex<float>, 1, torch::RestrictPtrTraits> data,
     torch::PackedTensorAccessor32<c10::complex<float>, 3, torch::RestrictPtrTraits> grid,
     const int N_k, const int Nx, const int Ny, const int Nz,
     const float half_width_x, const float half_width_y, const float half_width_z,
-    const float beta, const float kernel_norm, const bool chop) {
+    const float beta, const float kernel_norm) {
 
     // Get the point
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -94,28 +168,40 @@ __global__ void gridding_kernel_3d(
  
     c10::complex<float> data_val = data[tid];
     
+    // Cache the kernel value for y and x since they are reused across the z loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+    // Precompute kernel values for x and y dimensions
+    for( int y = y0; y <= y1; ++y ) {
+        cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        if(chop) {
+            cached_kernel_y[y - y0] *= get_chop_sign(y); // Apply chop
+        }
+    }
+
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] =  kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+
     //
     //  Add the point to the grid
     // 
-    float wb = kernel_norm;
+    #pragma unroll
     for( int z = z0; z <= z1; ++z ) {
-        float wz = wb * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
+        float wz = kernel_norm * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
         if (chop){
-            wz *= ((float)(2 * (z % 2) - 1)); // Apply chop
+            wz *= get_chop_sign(z); // Apply chop
         }
 
         for( int y = y0; y <= y1; ++y ) {
-            float wy = wz * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
-            if (chop){
-                wy *= ((float)(2 * (y % 2) - 1)); // Apply chop
-            }
+            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
             
             for( int x = x0; x <= x1; ++x ) {
                 
-                float wx = wy * kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
-                if (chop){
-                    wx *= ((float)(2 * (x % 2) - 1)); // Apply chop
-                }
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
                 // ATOMIC ADD: Multiple threads might write to the same grid location
                 atomicAdd(reinterpret_cast<float*>(&grid[z][y][x]), data_val.real() * wx);
@@ -127,13 +213,76 @@ __global__ void gridding_kernel_3d(
 
 
 // Gridding Kernel: Spreads non-uniform data to a uniform oversampled grid
+template<bool chop>
+__global__ void interpolation_kernel_2d(
+    const torch::PackedTensorAccessor32<float, 2, torch::RestrictPtrTraits> k_coords,
+    torch::PackedTensorAccessor32<c10::complex<float>, 1, torch::RestrictPtrTraits> data,
+    const torch::PackedTensorAccessor32<c10::complex<float>, 2, torch::RestrictPtrTraits> grid,
+    const int N_k, const int Nx, const int Ny,
+    const float half_width_x, const float half_width_y,
+    const float beta, const float kernel_norm) {
+
+    // Get the point
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= N_k) return;
+
+    // K-space coordinates
+    float ky = k_coords[tid][0];
+    float kx = k_coords[tid][1];
+
+    // Starting point in the oversampled grid
+    int x0 = static_cast<int>(ceilf(kx - half_width_x));
+    int y0 = static_cast<int>(ceilf(ky - half_width_y));
+    
+    // Stoping point in the oversampled grid
+    int x1 = static_cast<int>(floorf(kx + half_width_x));
+    int y1 = static_cast<int>(floorf(ky + half_width_y));
+   
+    if( x0 < 0 || y0 < 0 || x1 >= Nx || y1 >= Ny ) {
+        data[tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
+        return; // Out of bounds, skip this thread
+    }
+
+    // cache the kernel for x since it is reused across the y loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    // Precompute kernel values for x dimension
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+    
+    //
+    //  Gather data from the grid
+    // 
+    c10::complex<float> accumulated_val(0.0f, 0.0f);
+
+    #pragma unroll
+    for( int y = y0; y <= y1; ++y ) {
+        float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        if(chop) {
+            wy *= get_chop_sign(y); // Apply chop
+        }
+    
+        for( int x = x0; x <= x1; ++x ) {
+            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+            accumulated_val += grid[y][x] * wx;
+        }
+    }
+    data[tid] = accumulated_val;
+}
+
+
+// Gridding Kernel: Spreads non-uniform data to a uniform oversampled grid
+template<bool chop>
 __global__ void interpolation_kernel_3d(
     const torch::PackedTensorAccessor32<float, 2, torch::RestrictPtrTraits> k_coords,
     torch::PackedTensorAccessor32<c10::complex<float>, 1, torch::RestrictPtrTraits> data,
     const torch::PackedTensorAccessor32<c10::complex<float>, 3, torch::RestrictPtrTraits> grid,
     const int N_k, const int Nx, const int Ny, const int Nz,
     const float half_width_x, const float half_width_y, const float half_width_z,
-    const float beta, const float kernel_norm, const bool chop) {
+    const float beta, const float kernel_norm) {
 
     // Get the point
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -154,7 +303,6 @@ __global__ void interpolation_kernel_3d(
     int y1 = static_cast<int>(floorf(ky + half_width_y));
     int z1 = static_cast<int>(floorf(kz + half_width_z));
     
-   
     if( x0 < 0 || y0 < 0 || z0 < 0 || x1 >= Nx || y1 >= Ny || z1 >= Nz ) {
         data[tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
         return; // Out of bounds, skip this thread
@@ -164,26 +312,41 @@ __global__ void interpolation_kernel_3d(
     //  Gather data from the grid
     // 
     c10::complex<float> accumulated_val(0.0f, 0.0f);
-    float wb = kernel_norm;
+    
+    // Cache the kernel value for y and x since they are reused across the z loop
+    float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+
+    // Precompute kernel values for x and y dimensions
+    for( int y = y0; y <= y1; ++y ) {
+        cached_kernel_y[y - y0] =  kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        if(chop) {
+            cached_kernel_y[y - y0] *= get_chop_sign(y); // Apply chop
+        }
+    }
+
+    for( int x = x0; x <= x1; ++x ) {
+        cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
+        if(chop) {
+            cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
+        }
+    }
+
+    #pragma unroll
     for( int z = z0; z <= z1; ++z ) {
         
-        float wz = wb * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
+        float wz = kernel_norm * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
         if(chop) {  
-            wz *= ((float)(2 * (z % 2) - 1)); // Apply chop
+            wz *= get_chop_sign(z); // Apply chop
         }
 
         for( int y = y0; y <= y1; ++y ) {
-            float wy = wz * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
-            if(chop) {
-                wy *= ((float)(2 * (y % 2) - 1)); // Apply chop
-            }
-        
+
+            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
+
             for( int x = x0; x <= x1; ++x ) {
                 
-                float wx = wy * kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
-                if(chop) {
-                    wx *= ((float)(2 * (x % 2) - 1)); // Apply chop
-                }
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
                 accumulated_val += grid[z][y][x] * wx;
             }
@@ -200,6 +363,9 @@ at::Tensor nufft_gridding_cuda(
     double width,
     double beta,
     bool chop) {
+    
+    // Check Kernel width
+    TORCH_CHECK(width > 0 && width <= MAX_KERNEL_WIDTH, "Kernel width must be between 0 and " + std::to_string(MAX_KERNEL_WIDTH));
 
     // Check input
     TORCH_CHECK(kdata.device().is_cuda(), "NUFFT::Gridding Only GPU tensors supported - kdata is not on GPU");
@@ -210,52 +376,247 @@ at::Tensor nufft_gridding_cuda(
     TORCH_CHECK(coords.device().is_cuda(), "NUFFT::Gridding Only GPU tensors supported - coords is not on GPU");
     TORCH_CHECK(coords.dtype() == torch::kFloat, "NUFFT::Gridding Only float32 tensors supported");
     TORCH_CHECK(coords.dim() == 2, "NUFFT::Gridding Expected 2D tensor for coordinates");
-    TORCH_CHECK(coords.size(1) == 3, "NUFFT::Gridding Expected coordinate tensor of size (N, 3)");
+    
+    // Double check if this is 2D or 3D by looking at the second dimension of the coordinates
+    const int N_dim = coords.size(1);
+    TORCH_CHECK(coords.size(1) == 3 || coords.size(1) == 2, "NUFFT::Gridding Expected coordinate tensor of size (N, 3) or (N, 2)");
 
     // Check image size
     // TORCH_CHECK(N.device().is_cuda(), "NUFFT::Gridding Only GPU tensors supported - N is not on GPU");
     TORCH_CHECK(N.dim() == 1, "NUFFT::Gridding Expected 1D tensor for image size");
-    TORCH_CHECK(N.size(0) == 3, "NUFFT::Gridding Expected size to be 3D");
-      
-    // Allocate grid
-    int64_t Nz = N[0].item<int64_t>();
-    int64_t Ny = N[1].item<int64_t>();
-    int64_t Nx = N[2].item<int64_t>();
-    at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCUDA);
-    at::Tensor grid = torch::zeros( {Nz, Ny, Nx}, kdata.options());
-    
-    // Half width
-    const float half_width_x = ((float)width) / 2.0;
-    const float half_width_y = ((float)width) / 2.0;
-    const float half_width_z = ((float)width) / 2.0;
+    TORCH_CHECK(N.size(0) == 3 || N.size(0) == 2, "NUFFT::Gridding Expected size to be 2D or 3D");
     
     // Number of points
     const int N_k = kdata.size(0);
     const int threads = 256;
     const int blocks = (N_k + threads - 1) / threads;
-    
-    // Integrate the kernel to normalize it
-    float kernel_norm = 0.0;
-    for(float k = 0; k <= 1.0; k+=0.01){
-        kernel_norm += 0.02*kaiser_bessel_kernel_1d(k, beta);
+
+    switch (N_dim) {
+
+        case(2):{   
+            // Allocate grid
+            int64_t Ny = N[0].item<int64_t>();
+            int64_t Nx = N[1].item<int64_t>();
+            at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCUDA);
+            at::Tensor grid = torch::zeros( {Ny, Nx}, kdata.options());
+            
+            // Half width
+            const float half_width_x = ((float)width) / 2.0;
+            const float half_width_y = ((float)width) / 2.0;
+            
+            // Integrate the kernel to normalize it
+            float kernel_norm = 1.0 / (4.0*half_width_x * half_width_y );
+
+            // Launch the kernel    
+            if( chop ){
+                gridding_kernel_2d<true><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny,
+                    half_width_x, half_width_y,
+                    beta, kernel_norm
+                );    
+            } else {
+                gridding_kernel_2d<false><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny,
+                    half_width_x, half_width_y,
+                    beta, kernel_norm
+                );    
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+            return grid;
+
+        }break;
+
+        case(3):{   
+            // Allocate grid
+            int64_t Nz = N[0].item<int64_t>();
+            int64_t Ny = N[1].item<int64_t>();
+            int64_t Nx = N[2].item<int64_t>();
+            at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCUDA);
+            at::Tensor grid = torch::zeros( {Nz, Ny, Nx}, kdata.options());
+            
+            // Half width
+            const float half_width_x = ((float)width) / 2.0;
+            const float half_width_y = ((float)width) / 2.0;
+            const float half_width_z = ((float)width) / 2.0;
+            
+            // Integrate the kernel to normalize it
+            float kernel_norm = 1.0 / (8.0*half_width_x * half_width_y * half_width_z);
+
+            // Launch the kernel
+            if( chop ){
+                gridding_kernel_3d<true><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny, Nz,
+                    half_width_x, half_width_y, half_width_z,
+                    beta, kernel_norm
+                );    
+            }else{
+                gridding_kernel_3d<false><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny, Nz,
+                    half_width_x, half_width_y, half_width_z,
+                    beta, kernel_norm
+                );    
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+            return grid;
+
+        }break;
     }
-    kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_z * half_width_y * half_width_x );
-    kernel_norm = 1.0 / (8.0*half_width_x * half_width_y * half_width_z);
 
-    // Launch the kernel    
-    gridding_kernel_3d<<<blocks, threads>>>(
-        coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
-        kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
-        grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
-        N_k, 
-        Nx, Ny, Nz,
-        half_width_x, half_width_y, half_width_z,
-        beta, kernel_norm, chop
-    );    
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    // Should never reach here
+    return at::Tensor();
+}
 
-    return grid;
 
+__host__ __device__ __forceinline__ float apodization_window(const int idx, const float width, const float beta, const int i, const int os_i, const bool chop) {
+    // Calculate apodization of kaiser-bessel type
+    float x = (idx - i / 2.0f) / os_i;
+    float apod = sqrtf(beta * beta - (M_PI * width * x) * (M_PI * width * x));
+    apod /= sinhf(apod);
+
+    if (chop && (idx % 2 == 0)) {
+        apod *= -1.0f; // Apply chop
+    }
+
+    return apod;
+}
+
+__global__ void apodization_kernel3(torch::PackedTensorAccessor32<c10::complex<float>, 3, torch::RestrictPtrTraits> output,
+                                    const float width, 
+                                    const float beta, 
+                                    const int nx, const int ny, const int nz,
+                                    const int nx_os, const int ny_os, const int nz_os,
+                                    const bool chop,
+                                    const float scale) {                                
+
+    // 1. Calculate global 3D coordinates
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+
+    // 2. Boundary check
+    if (x < nx && y < ny && z < nz) {
+        // 3. Evaluate and multiply in-place
+        float apod_z = apodization_window(z, width, beta, nz, nz_os, chop);
+        apod_z *= apodization_window(y, width, beta, ny, ny_os, chop);
+        apod_z *= apodization_window(x, width, beta, nx, nx_os, chop);
+        apod_z *= scale; // Apply scaling factor
+
+        output[z][y][x] *= apod_z;
+       
+    }
+}
+
+__global__ void apodization_kernel2(torch::PackedTensorAccessor32<c10::complex<float>, 2, torch::RestrictPtrTraits> output,
+                                    const float width, 
+                                    const float beta, 
+                                    const int nx, const int ny,
+                                    const int nx_os, const int ny_os,
+                                    const bool chop,
+                                    const float scale) {                                
+
+    // 1. Calculate global 2D coordinates
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    // 2. Boundary check
+    if (x < nx && y < ny) {
+        // 3. Evaluate and multiply in-place
+        float apod_x = apodization_window(x, width, beta, nx, nx_os, chop);
+        float apod_y = apodization_window(y, width, beta, ny, ny_os, chop);
+        output[y][x] *= apod_x * apod_y * scale;
+        
+    }
+}
+
+
+void apodize_cuda(torch::Tensor output, double width, double beta, double oversamp, bool chop, double scale) {
+
+    TORCH_CHECK(output.device().is_cuda(), "Only GPU tensors supported");
+    TORCH_CHECK(output.dtype() == torch::kComplexFloat, "Only complex float32 tensors supported");
+    TORCH_CHECK(output.dim() == 3 || output.dim() == 2, "Expected 2D or 3D tensor for apodization");
+
+    int N_dim = output.dim();
+
+    switch(N_dim){
+
+        case(2):{
+            // Grab the size of the input tensor
+            int ny = output.size(0);
+            int nx = output.size(1);
+
+            // Calculate oversampled dimensions
+            int nx_os = static_cast<int>(ceilf(nx * oversamp)); 
+            int ny_os = static_cast<int>(ceilf(ny * oversamp));
+            
+            // Define block and grid dimensions
+            dim3 threadsPerBlock(16, 16); 
+            dim3 numBlocks(
+                (nx + threadsPerBlock.x - 1) / threadsPerBlock.x,
+                (ny + threadsPerBlock.y - 1) / threadsPerBlock.y
+            );
+
+            apodization_kernel2<<<numBlocks, threadsPerBlock>>>(
+                output.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
+                width, beta,
+                nx, ny,
+                nx_os, ny_os,
+                chop, scale
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }break;
+
+        case(3):{
+            // Grab the size of the input tensor
+            int nz = output.size(0);
+            int ny = output.size(1);
+            int nx = output.size(2);
+
+            // Calculate oversampled dimensions
+            int nx_os = static_cast<int>(ceilf(nx * oversamp)); 
+            int ny_os = static_cast<int>(ceilf(ny * oversamp));
+            int nz_os = static_cast<int>(ceilf(nz * oversamp));
+            
+            // Define block and grid dimensions
+            dim3 threadsPerBlock(8, 8, 8); 
+            dim3 numBlocks(
+                (nx + threadsPerBlock.x - 1) / threadsPerBlock.x,
+                (ny + threadsPerBlock.y - 1) / threadsPerBlock.y,
+                (nz + threadsPerBlock.z - 1) / threadsPerBlock.z
+            );
+
+            apodization_kernel3<<<numBlocks, threadsPerBlock>>>(
+                output.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
+                width, beta,
+                nx, ny, nz,
+                nx_os, ny_os, nz_os,
+                chop, scale
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }break;
+
+        default:{
+            // Should never reach here due to the earlier check
+            return;
+        }break;
+    }
 }
 
 
@@ -266,62 +627,125 @@ at::Tensor nufft_interpolation_cuda(
     double beta,
     bool chop) {
     
+    // Check Kernel width
+    TORCH_CHECK(width > 0 && width <= MAX_KERNEL_WIDTH, "Kernel width must be between 0 and " + std::to_string(MAX_KERNEL_WIDTH));
+    
     // Check input
     TORCH_CHECK(grid.device().is_cuda(), "Only GPU tensors supported");
     TORCH_CHECK(grid.dtype() == torch::kComplexFloat, "Only complex float64 tensors supported");
-    TORCH_CHECK(grid.dim() == 3, "Expected 3D tensor");
+    TORCH_CHECK(grid.dim() == 3 || grid.dim() == 2, "Expected 2D or 3D tensor");
 
     // Check coordinates
     TORCH_CHECK(coords.device().is_cuda(), "NUFFT::Gridding Only GPU tensors supported");
     TORCH_CHECK(coords.dtype() == torch::kFloat, "NUFFT::Gridding Only float32 tensors supported");
     TORCH_CHECK(coords.dim() == 2, "NUFFT::Gridding Expected 2D tensor for coordinates");
-    TORCH_CHECK(coords.size(1) == 3, "NUFFT::Gridding Expected coordinate tensor of size (N, 3)");
+    TORCH_CHECK(coords.size(1) == 3 || coords.size(1) == 2, "NUFFT::Gridding Expected coordinate tensor of size (N, 3) or (N, 2)");
 
-    // Allocate grid
-    const int64_t Nz = grid.size(0);
-    const int64_t Ny = grid.size(1);
-    const int64_t Nx = grid.size(2);
+    // Get the number of dimensions to switch between 2D and 3D kernels
+    const int N_dim = coords.size(1);
     
     // Allocate grid to contain the kspace data
     const int N_k = coords.size(0);
     at::Tensor kdata = torch::zeros( {N_k}, grid.options());
-    
-    // Half width
-    const float half_width_x = ((float)width) / 2.0;
-    const float half_width_y = ((float)width) / 2.0;
-    const float half_width_z = ((float)width) / 2.0;
-    
+
     // Number of points
     const int threads = 256;
     const int blocks = (N_k + threads - 1) / threads;
-    
-    // Integrate the kernel to normalize it
-    float kernel_norm = 0.0;
-    for(float k = 0; k <= 1.0; k+=0.01){
-        kernel_norm += 0.02*kaiser_bessel_kernel_1d(k, beta);
+
+    switch (N_dim) {
+
+        case(2):{
+            // Allocate grid
+            const int64_t Ny = grid.size(0);
+            const int64_t Nx = grid.size(1);
+            
+            // Half width
+            const float half_width_x = ((float)width) / 2.0;
+            const float half_width_y = ((float)width) / 2.0;
+
+            // Integrate the kernel to normalize it
+            float kernel_norm = 1.0 / (4.0*half_width_x * half_width_y);
+
+            // Launch the kernel    
+            if (chop){
+                interpolation_kernel_2d<true><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny,
+                    half_width_x, half_width_y,
+                    beta, kernel_norm
+                );  
+            } else {
+                interpolation_kernel_2d<false><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny,
+                    half_width_x, half_width_y,
+                    beta, kernel_norm
+                );  
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+            return kdata;
+
+        }break;
+
+        case(3):{
+            // Allocate grid
+            const int64_t Nz = grid.size(0);
+            const int64_t Ny = grid.size(1);
+            const int64_t Nx = grid.size(2);
+            
+            // Half width
+            const float half_width_x = ((float)width) / 2.0;
+            const float half_width_y = ((float)width) / 2.0;
+            const float half_width_z = ((float)width) / 2.0;
+            
+            // Integrate the kernel to normalize it
+            float kernel_norm = 1.0 / (8.0*half_width_x * half_width_y * half_width_z);
+
+            // Launch the kernel
+            if(chop){
+                interpolation_kernel_3d<true><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny, Nz,
+                    half_width_x, half_width_y, half_width_z,
+                    beta, kernel_norm
+                );  
+            } else {
+                interpolation_kernel_3d<false><<<blocks, threads>>>(
+                    coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
+                    kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
+                    grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
+                    N_k, 
+                    Nx, Ny, Nz,
+                    half_width_x, half_width_y, half_width_z,
+                    beta, kernel_norm
+                );  
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+            return kdata;
+
+        }break;
     }
-    kernel_norm = 1.0 / ( kernel_norm * kernel_norm * kernel_norm * half_width_z * half_width_y * half_width_x );
-    kernel_norm = 1.0 / (8.0*half_width_x * half_width_y * half_width_z);
 
-    // Launch the kernel    
-    interpolation_kernel_3d<<<blocks, threads>>>(
-        coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
-        kdata.packed_accessor32<c10::complex<float>, 1, torch::RestrictPtrTraits>(),
-        grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
-        N_k, 
-        Nx, Ny, Nz,
-        half_width_x, half_width_y, half_width_z,
-        beta, kernel_norm, chop
-    );  
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    return kdata;
+    // Should never reach here
+    return at::Tensor();
 
 }
 
 TORCH_LIBRARY_IMPL(yanufft, CUDA, m) {
     m.impl("nufft_gridding", &nufft_gridding_cuda);
     m.impl("nufft_interpolation", &nufft_interpolation_cuda);
+    m.impl("apodize", &apodize_cuda);
 }
 
 }
