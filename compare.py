@@ -11,8 +11,12 @@ if __name__ == "__main__":
     Ncoils = 1
 
     # Benchmarking for rough comparisons
-    start_event = torch.cuda.Event(enable_timing=True)
-    end_event = torch.cuda.Event(enable_timing=True)
+    if torch.cuda.is_available():
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+    else:
+        start_event = None
+        end_event = None
 
     for ndim in [3,2]:
 
