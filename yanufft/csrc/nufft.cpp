@@ -72,7 +72,7 @@ namespace yanufft {
 
 
 /// Forward NUFFT with Image to K-space operator.
-/// @param input  Image tensor, expected to be a 3D tensor of complex64 values.
+/// @param input  Image tensor, expected to be a 2D or 3D tensor of complex64 values (e.g., [H, W] or [D, H, W]).
 /// @param coord  Coordinate tensor, expected to be a 2D tensor of float32 values of size (N, 3) or (N, 2).
 /// @param width  Width of the kernel in each dimension.
 /// @param beta   Beta parameter for the kernel, used to control the shape of the kernel
