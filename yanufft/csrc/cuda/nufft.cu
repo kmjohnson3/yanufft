@@ -101,29 +101,36 @@ __global__ void gridding_kernel_2d(
    
     // Cache the kernel for x since it is reused across the y loop
     float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+    
     for( int x = x0; x <= x1; ++x ) {
         cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
         if(chop) {
             cached_kernel_x[x - x0] *= get_chop_sign(x); // Apply chop
         }
     }
-    
-    //
-    //  Add the point to the grid
-    // 
-    #pragma unroll
+
     for( int y = y0; y <= y1; ++y ) {
 
-        float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
         if (chop){
-            wy *= get_chop_sign(y); // Apply chop
+            cached_kernel_y[y - y0] *= get_chop_sign(y); // Apply chop
         }
-        
-        for( int x = x0; x <= x1; ++x ) {
-            
-            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+    }
 
-            for (int b = 0; b < N_b; ++b) {
+    //
+    //  Add the point to the grid
+    //
+    for (int b = 0; b < N_b; ++b) {
+
+        #pragma unroll
+        for( int y = y0; y <= y1; ++y ) {
+            float wy = cached_kernel_y[y - y0];
+
+            for( int x = x0; x <= x1; ++x ) {
+                
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+            
                 // Data point for this thread
                 c10::complex<float> data_val = data[b][tid];
 
@@ -172,6 +179,8 @@ __global__ void gridding_kernel_3d(
     // Cache the kernel value for y and x since they are reused across the z loop
     float cached_kernel_x[MAX_KERNEL_WIDTH+1];
     float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_z[MAX_KERNEL_WIDTH+1];
+
     // Precompute kernel values for x and y dimensions
     for( int y = y0; y <= y1; ++y ) {
         cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
@@ -187,24 +196,27 @@ __global__ void gridding_kernel_3d(
         }
     }
 
-    //
-    //  Add the point to the grid
-    // 
-    #pragma unroll
     for( int z = z0; z <= z1; ++z ) {
-        float wz = kernel_norm * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
+        cached_kernel_z[z - z0]  = kernel_norm * kaiser_bessel_kernel_1d( ((float)z - kz) / half_width_z, beta);
         if (chop){
-            wz *= get_chop_sign(z); // Apply chop
+            cached_kernel_z[z - z0] *= get_chop_sign(z); // Apply chop
         }
+    }
 
-        for( int y = y0; y <= y1; ++y ) {
-            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
+    for (int b = 0; b < N_b; ++b) {
+        //
+        //  Add the point to the grid
+        // 
+        #pragma unroll
+        for( int z = z0; z <= z1; ++z ) {
+            float wz = cached_kernel_z[z - z0];
             
-            for( int x = x0; x <= x1; ++x ) {
+            for( int y = y0; y <= y1; ++y ) {
+                float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
                 
-                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                for( int x = x0; x <= x1; ++x ) {        
+                    float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                 
-                for (int b = 0; b < N_b; ++b) {
                     // Data point for this thread
                     c10::complex<float> data_val = data[b][tid];
     
@@ -253,6 +265,8 @@ __global__ void interpolation_kernel_2d(
 
     // cache the kernel for x since it is reused across the y loop
     float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+    float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+    
     // Precompute kernel values for x dimension
     for( int x = x0; x <= x1; ++x ) {
         cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, beta);
@@ -261,24 +275,36 @@ __global__ void interpolation_kernel_2d(
         }
     }
     
-    //
-    //  Gather data from the grid
-    // 
-    #pragma unroll
     for( int y = y0; y <= y1; ++y ) {
-        float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+        cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
         if(chop) {
-            wy *= get_chop_sign(y); // Apply chop
-        }
-    
-        for( int x = x0; x <= x1; ++x ) {
-            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-
-            for (int b = 0; b < N_b; ++b) {
-                data[b][tid] += grid[b][y][x] * wx;
-            }
+            cached_kernel_y[y - y0] *= get_chop_sign(y); // Apply chop
         }
     }
+    
+    for( int b=0; b < N_b; ++b) {
+        c10::complex<float> accumulated_value(0.0f, 0.0f); // Initialize data value to zero
+        //
+        //  Gather data from the grid
+        // 
+        #pragma unroll
+        for( int y = y0; y <= y1; ++y ) {
+            float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
+            if(chop) {
+                wy *= get_chop_sign(y); // Apply chop
+            }
+        
+            for( int x = x0; x <= x1; ++x ) {
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+
+                    accumulated_value += grid[b][y][x] * wx;
+                
+            }
+        }
+        data[b][tid] = accumulated_value;
+    }
+
+
 }
 
 
@@ -349,9 +375,11 @@ __global__ void interpolation_kernel_3d(
         }
     }
 
-    #pragma unroll
+    
     for (int b = 0; b < N_b; ++b) {
-        data[b][tid] = c10::complex<float>(0.0f, 0.0f);
+        c10::complex<float>accumulated_value(0.0f, 0.0f); // Initialize data value to zero
+        
+        #pragma unroll
         for( int z = z0; z <= z1; ++z ) {
         
             float wz = cached_kernel_z[z - z0]; // Reuse cached kernel value for z
@@ -363,10 +391,11 @@ __global__ void interpolation_kernel_3d(
                 for( int x = x0; x <= x1; ++x ) {
                 
                     float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                    data[b][tid] += grid[b][z][y][x] * wx;
+                    accumulated_value += grid[b][z][y][x] * wx;
                 }
             }
         }
+        data[b][tid] = accumulated_value;
     }
 
 }

@@ -9,7 +9,7 @@ if __name__ == "__main__":
     # Fake data
     N = 256
     Ncoils = 1
-    coil_batch_size = 1    
+    coil_batch_size = None
 
     # Benchmarking for rough comparisons
     if torch.cuda.is_available():

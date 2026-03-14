@@ -10,7 +10,7 @@ if __name__ == "__main__":
     # Fake data
     N = 256
     Ncoils = 8
-    coil_batch_size = 2
+    coil_batch_size = 1
 
 
     for ndim in [2,3]:

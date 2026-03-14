@@ -354,6 +354,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
 
                 // Cache the kernel for x since it is reused across the y loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+                float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+
                 for( int x = x0; x <= x1; ++x ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
@@ -362,17 +364,19 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 }
 
                 for(auto y = y0; y<= y1; ++y){
-                    float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
+                    cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
                     if (chop){
-                        wy *= ((float)(2 * (y % 2) - 1));
+                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1));
                     }
+                }
 
-                    for(auto x = x0; x<= x1; ++x){
-                        float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                        
+                for(auto b = 0; b < Nbatch; ++b){
+                    for(auto y = y0; y<= y1; ++y){
+                        float wy = cached_kernel_y[y - y0];
 
-
-                        for(auto b = 0; b < Nbatch; ++b){
+                        for(auto x = x0; x<= x1; ++x){
+                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                       
                             // Grab weighted data point
                             c10::complex<float> weighted_value = w * kdataA[b][idx];
                             float real_weighted_value = weighted_value.real();
@@ -446,6 +450,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 // cache the kernels for x and y since they are reused across the z loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+                float cached_kernel_z[MAX_KERNEL_WIDTH+1];  
                 for( int y = y0; y <= y1; ++y ) {
                     cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
@@ -460,19 +465,24 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                     }
                 }
 
-                for(auto z = z0; z <= z1; ++z){
-                    float wz = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / (half_width_z), param_z);
-                    if (chop){
-                        wz *= ((float)(2 * (z % 2) - 1));
+                for( int z = z0; z <= z1; ++z ) {
+                    cached_kernel_z[z - z0] = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
+                    if(chop) {
+                        cached_kernel_z[z - z0] *= ((float)(2 * (z % 2) - 1)); // Apply chop
                     }
+                }
 
-                    for(auto y = y0; y<= y1; ++y){
-                        float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y 
+                for(auto b = 0; b < Nbatch; ++b){
 
-                        for(auto x = x0; x<= x1; ++x){
-                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                    for(auto z = z0; z <= z1; ++z){
+                        float wz = cached_kernel_z[z - z0]; // Reuse cached kernel value for z
+
+                        for(auto y = y0; y<= y1; ++y){
+                            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y 
+
+                            for(auto x = x0; x<= x1; ++x){
+                                float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                             
-                            for(auto b = 0; b < Nbatch; ++b){
                                 // Grab weighted data point
                                 c10::complex<float> weighted_value = w * kdataA[b][idx];
                                 float real_weighted_value = weighted_value.real();
