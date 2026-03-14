@@ -21,6 +21,7 @@ __all__ = [
     "nufft_interpolation"
 ]
 
+
 def apodize_compiled(input: Tensor, width: float, beta: float, oversamp: float, chop: bool, scale: float=1.0):
 
     if( input.dtype == torch.complex64 or input.dtype == torch.complex128):
@@ -192,7 +193,7 @@ def nufft(input, coord, oversamp=1.25, width=4):
 
     # Interpolate
     coord = _scale_coord(coord, input.shape, oversamp,)
-    
+
     # C++ or CUDA backend
     output = nufft_interpolation(output, coord, float(width), float(beta), True)
 
@@ -203,7 +204,7 @@ def _zeropad3(input, target_shape):
 
     input_shape = input.shape # Get the full shape
     in_z, in_y, in_x = input_shape[-3:] 
-    target_z, target_y, target_x = target_shape
+    target_z, target_y, target_x = target_shape[-3:]
 
     # Check if padding is needed (target size must be >= input size)
     if not (target_z >= in_z and target_y >= in_y and target_x >= in_x):
@@ -238,7 +239,7 @@ def _zeropad2(input, target_shape):
 
     input_shape = input.shape # Get the full shape
     in_y, in_x = input_shape[-2:] 
-    target_y, target_x = target_shape
+    target_y, target_x = target_shape[-2:]
 
     # Check if padding is needed (target size must be >= input size)
     if not (target_y >= in_y and target_x >= in_x):
@@ -631,8 +632,7 @@ class NUFFTadjoint(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *grad_outputs):
         grad_output, = grad_outputs
-        print(f'grad_output shape {grad_output.shape}')
-        
+
         # Get saved tensors
         coord, y = ctx.saved_tensors
 
@@ -654,14 +654,19 @@ class NUFFTadjoint(torch.autograd.Function):
 
 class SENSEadjoint(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, coord, y, smaps):
-        ctx.save_for_backward(coord, y, smaps)
+    def forward(ctx, coord, y, smaps, batch_size=1):
+        
+        # Get the number of batches
+        ncoils = smaps.shape[0]
+        batch_size = batch_size if batch_size is not None else ncoils
+
+        ctx.save_for_backward(coord, y, smaps, batch_size)
         
         # NUFFT Operators
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord)
+            A = Sense_op2D(smaps, coord, batch_size)
         else:
-            A = Sense_op3D(smaps, coord)
+            A = Sense_op3D(smaps, coord, batch_size)
 
         # Adjoint NUFFT
         output = A.adjoint(y)
@@ -673,13 +678,13 @@ class SENSEadjoint(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Get saved tensors
-        coord, y, smaps = ctx.saved_tensors
+        coord, y, smaps, batch_size = ctx.saved_tensors
 
         # NUFFT Operators
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord)
+            A = Sense_op2D(smaps, coord, batch_size)
         else:   
-            A = Sense_op3D(smaps, coord)
+            A = Sense_op3D(smaps, coord, batch_size)
 
         # Gradient of coordinates        
         grad_input = A.backward_adjoint(y, grad_output)      # (klength, 2)
@@ -692,7 +697,7 @@ class SENSEadjoint(torch.autograd.Function):
 
 class SENSE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, coord, im, smaps):
+    def forward(ctx, coord, im, smaps, batch_size=1):
         """
 
         :param coord: Tensor (total pts, ndim). need to be on gpu
@@ -700,13 +705,17 @@ class SENSE(torch.autograd.Function):
         :param smaps: Tensor (c, xres, yres, zres). can be on cpu
         :return: kdata, tensor of (c, total pts) on gpu
         """
-        ctx.save_for_backward(coord, im, smaps)
+
+        ncoils = smaps.shape[0]
+        batch_size = batch_size if batch_size is not None else ncoils
+
+        ctx.save_for_backward(coord, im, smaps, batch_size)
         
         # Create the operator
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord)
+            A = Sense_op2D(smaps, coord, batch_size)
         else:
-            A = Sense_op3D(smaps, coord)
+            A = Sense_op3D(smaps, coord, batch_size)
 
         # Apply forward NUFFT
         output = A.forward(im)
@@ -719,13 +728,13 @@ class SENSE(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Unpack saved tensors
-        coord, im, smaps = ctx.saved_tensors
+        coord, im, smaps, batch_size = ctx.saved_tensors
 
         # Create the operator
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord)
+            A = Sense_op2D(smaps, coord, batch_size)
         else: 
-            A = Sense_op3D(smaps, coord)
+            A = Sense_op3D(smaps, coord, batch_size)
 
         # Gradient coordinates
         grad_input = A.backward_forward(im, grad_output)
@@ -737,12 +746,13 @@ class SENSE(torch.autograd.Function):
 
 
 class Sense_op3D():
-    def __init__(self, smaps: Tensor, coord: Tensor):
+    def __init__(self, smaps: Tensor, coord: Tensor, batch_size: int=1):
         self.torch_dtype = torch.float32
         self.torch_cpxdtype = torch.complex64
 
         self.smaps = smaps
         self.coord = coord
+        self.batch_size = batch_size
 
         # Shape of image 
         self.nz = smaps.shape[-3]
@@ -763,20 +773,39 @@ class Sense_op3D():
 
     def forward(self, im: Tensor) -> Tensor:
         
-        # Get kspace for each coil
-        y = []
-        for coil in range(self.ncoils):
-            y.append(nufft(self.smaps[coil]*im, self.coord))
-        y = torch.stack(y, dim=0)
+        # Number of batches
+        num_coil_batches = (self.ncoils + self.batch_size - 1) // self.batch_size
+
+        # Allocate space for output
+        y = torch.empty((self.ncoils, self.coord.shape[0]), dtype=self.torch_cpxdtype, device=im.device)
+        
+        # Get Kspace for each coil
+        for batch in range(num_coil_batches):
+            coil_start = batch * self.batch_size
+            coil_stop =  (batch+1) * self.batch_size
+            y[coil_start:coil_stop] = nufft(self.smaps[coil_start:coil_stop]*im, self.coord)
+
+        # # Get kspace for each coil
+        # y = []
+        # for coil in range(self.ncoils):
+        #     y.append(nufft(self.smaps[coil, None]*im, self.coord))
+        # y = torch.cat(y, dim=0)
         
         return y
 
     def adjoint(self, y: Tensor)-> Tensor:
 
-        # Create adjoint image for each coil
-        im = nufft_adjoint(y[0], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[0])
-        for coil in range(1,self.ncoils):
-            im += nufft_adjoint(y[coil],self.coord, oshape=self.image_shape)*torch.conj(self.smaps[coil])
+        # Number of batches
+        num_coil_batches = (self.ncoils + self.batch_size - 1) // self.batch_size
+
+        im = torch.sum(nufft_adjoint(y[0:self.batch_size], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[0:self.batch_size]), dim=0)
+        for batch in range(1, num_coil_batches):
+            im += torch.sum(nufft_adjoint(y[batch*self.batch_size:(batch+1)*self.batch_size], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[batch*self.batch_size:(batch+1)*self.batch_size]), dim=0)
+
+        # # Create adjoint image for each coil
+        # im = nufft_adjoint(y[0, None], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[0])
+        # for coil in range(1,self.ncoils):
+        #     im += nufft_adjoint(y[coil, None],self.coord, oshape=self.image_shape)*torch.conj(self.smaps[coil])
      
         return im
 
@@ -831,12 +860,13 @@ class Sense_op3D():
 
 
 class Sense_op2D():
-    def __init__(self, smaps: Tensor, coord: Tensor):
+    def __init__(self, smaps: Tensor, coord: Tensor, batch_size: int=1):
         self.torch_dtype = torch.float32
         self.torch_cpxdtype = torch.complex64
 
         self.smaps = smaps
         self.coord = coord
+        self.batch_size = batch_size
 
         # Shape of image 
         self.ny = smaps.shape[-2]
@@ -857,23 +887,42 @@ class Sense_op2D():
 
     def forward(self, im: Tensor) -> Tensor:
         
-        # Get kspace for each coil
-        y = []
-        for coil in range(self.ncoils):
-            y.append(nufft(self.smaps[coil]*im, self.coord))
-        y = torch.stack(y, dim=0)
+        # Number of batches
+        num_coil_batches = (self.ncoils + self.batch_size - 1) // self.batch_size
+
+        # Allocate space for output
+        y = torch.empty((self.ncoils, self.coord.shape[0]), dtype=self.torch_cpxdtype, device=im.device)
+        
+        # Get Kspace for each coil
+        for batch in range(num_coil_batches):
+            coil_start = batch * self.batch_size
+            coil_stop =  (batch+1) * self.batch_size
+            y[coil_start:coil_stop] = nufft(self.smaps[coil_start:coil_stop]*im, self.coord)
+
+        # # Get kspace for each coil
+        # y = []
+        # for coil in range(self.ncoils):
+        #     y.append(nufft(self.smaps[coil, None]*im, self.coord))
+        # y = torch.cat(y, dim=0)
         
         return y
 
     def adjoint(self, y: Tensor)-> Tensor:
 
-        # Create adjoint image for each coil
-        im = nufft_adjoint(y[0], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[0])
-        for coil in range(1,self.ncoils):
-            im += nufft_adjoint(y[coil],self.coord, oshape=self.image_shape)*torch.conj(self.smaps[coil])
+        # Number of batches
+        num_coil_batches = (self.ncoils + self.batch_size - 1) // self.batch_size
+
+        im = torch.sum(nufft_adjoint(y[0:self.batch_size], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[0:self.batch_size]), dim=0)
+        for batch in range(1, num_coil_batches):
+            im += torch.sum(nufft_adjoint(y[batch*self.batch_size:(batch+1)*self.batch_size], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[batch*self.batch_size:(batch+1)*self.batch_size]), dim=0)
+
+        # # Create adjoint image for each coil
+        # im = nufft_adjoint(y[0, None], self.coord, oshape=self.image_shape)*torch.conj(self.smaps[0])
+        # for coil in range(1,self.ncoils):
+        #     im += nufft_adjoint(y[coil, None],self.coord, oshape=self.image_shape)*torch.conj(self.smaps[coil])
      
         return im
-
+    
     def backward_forward(self, im, g):
         
         if self.coord.requires_grad is False:
@@ -918,16 +967,20 @@ class Sense_op2D():
 
 
 class Nufft_op3D():
-    def __init__(self, image_shape: Tensor, coord: Tensor):
+    def __init__(self, image_shape: Tensor, coord: Tensor, batch_size: int = 1):
         self.torch_dtype = torch.float32
         self.torch_cpxdtype = torch.complex64
 
         self.coord = coord
 
         # Shape of image 
-        self.nz = image_shape[0]
-        self.ny = image_shape[1]
-        self.nx = image_shape[2]
+        self.nz = image_shape[-1]
+        self.ny = image_shape[-2]
+        self.nx = image_shape[-3]
+
+        # For batching, set to total images is None is passed
+        total_images = torch.prod(torch.tensor(image_shape[:-3])) 
+        self.batch_size = batch_size if batch_size is not None else total_images
 
         # Get Image shape
         self.image_shape = image_shape
@@ -945,8 +998,8 @@ class Nufft_op3D():
         # Get kspace for each coil/encode/batch
         y = []
         for coil in range(im.shape[0]):
-            y.append(nufft(im[coil], self.coord))
-        y = torch.stack(y, dim=0)
+            y.append(nufft(im[coil, None], self.coord))
+        y = torch.cat(y, dim=0)
         
         return y
 
@@ -955,8 +1008,8 @@ class Nufft_op3D():
         # Create adjoint image for each coil
         im = []
         for coil in range(y.shape[0]):
-            im.append(nufft_adjoint(y[coil], self.coord, oshape=self.image_shape))
-        im = torch.stack(im, dim=0)
+            im.append(nufft_adjoint(y[coil, None], self.coord, oshape=self.image_shape))
+        im = torch.cat(im, dim=0)
 
         return im
 
@@ -1010,15 +1063,19 @@ class Nufft_op3D():
 
 
 class Nufft_op2D():
-    def __init__(self, image_shape: Tensor, coord: Tensor):
+    def __init__(self, image_shape: Tensor, coord: Tensor, batch_size: int = 1):
         self.torch_dtype = torch.float32
         self.torch_cpxdtype = torch.complex64
 
         self.coord = coord
 
         # Shape of image 
-        self.ny = image_shape[0]
-        self.nx = image_shape[1]
+        self.ny = image_shape[-2]
+        self.nx = image_shape[-1]
+
+        # For batching, set to total images is None is passed
+        total_images = torch.prod(torch.tensor(image_shape[:-2])) 
+        self.batch_size = batch_size if batch_size is not None else total_images
 
         # Get Image shape
         self.image_shape = image_shape
@@ -1035,8 +1092,8 @@ class Nufft_op2D():
         # Get kspace for each coil/encode/batch
         y = []
         for coil in range(im.shape[0]):
-            y.append(nufft(im[coil], self.coord))
-        y = torch.stack(y, dim=0)
+            y.append(nufft(im[coil,None], self.coord))
+        y = torch.cat(y, dim=0)
         
         return y
 
@@ -1045,8 +1102,8 @@ class Nufft_op2D():
         # Create adjoint image for each coil
         im = []
         for coil in range(y.shape[0]):
-            im.append(nufft_adjoint(y[coil], self.coord, oshape=self.image_shape))
-        im = torch.stack(im, dim=0)
+            im.append(nufft_adjoint(y[coil,None], self.coord, oshape=self.image_shape))
+        im = torch.cat(im, dim=0)
 
         return im
 

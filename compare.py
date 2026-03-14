@@ -9,6 +9,7 @@ if __name__ == "__main__":
     # Fake data
     N = 256
     Ncoils = 1
+    coil_batch_size = 1    
 
     # Benchmarking for rough comparisons
     if torch.cuda.is_available():
@@ -22,8 +23,10 @@ if __name__ == "__main__":
 
         if ndim == 3:
             image = torch.zeros((N,N,N)).to(torch.complex64)
-            image[64:-64,64:-64,64:-64] = 1.0
-            smaps = torch.ones((Ncoils,N,N,N),dtype=torch.complex64)
+            start = N // 4
+            end = 3 * N // 4
+            image[start:end, start:end, start:end] = 1.0 + 1.0j
+            smaps = torch.randn((Ncoils,N,N,N),dtype=torch.complex64)
 
             # 3D Radial coordinates
             kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
@@ -51,8 +54,10 @@ if __name__ == "__main__":
         elif ndim == 2:
             
             image = torch.zeros((N,N)).to(torch.complex64)
-            image[64:-64,64:-64] = 1.0
-            smaps = torch.ones((Ncoils,N,N),dtype=torch.complex64)
+            start = N // 4
+            stop = 3 * N // 4
+            image[start:stop, start:stop] = 1.0  + 1.0j
+            smaps = torch.randn((Ncoils,N,N),dtype=torch.complex64)
 
             # 2D Radial coordinates
             kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
@@ -99,13 +104,13 @@ if __name__ == "__main__":
 
             # YANUFFT Results
             start_event.record()
-            kdata = yanufft.ops.SENSE.apply(coord, image, smaps)
+            kdata = yanufft.ops.SENSE.apply(coord, image, smaps, coil_batch_size)
             end_event.record()
             torch.cuda.synchronize()  # Ensure all operations are complete before measuring time
             time_yanufft_SENSE = start_event.elapsed_time(end_event)  # Time in milliseconds
 
             start_event.record()
-            out_image = yanufft.ops.SENSEadjoint.apply(coord, kdata * dcf, smaps)
+            out_image = yanufft.ops.SENSEadjoint.apply(coord, kdata * dcf, smaps, coil_batch_size)
             end_event.record()
             torch.cuda.synchronize()  # Ensure all operations are complete before measuring time
             time_yanufft_SENSE_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds
@@ -118,7 +123,6 @@ if __name__ == "__main__":
             coord_sp = sp.from_pytorch(coord)
             dcf_sp = sp.from_pytorch(dcf)
 
-            coil_batch_size = 1 if ndim == 3 else Ncoils
             sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=coil_batch_size)
             sense_adjoint = sense_op.H
 
@@ -138,7 +142,7 @@ if __name__ == "__main__":
             kdata_sigpy = torch.tensor(sp.to_device(kdata_sigpy, sp.Device(sp.cpu_device))).to(device)
             out_image_sigpy = torch.tensor(sp.to_device(out_image_sigpy, sp.Device(sp.cpu_device))).to(device)
 
-            print(f'--- {ndim}D ---')
+            print(f'--- {ndim}D --- Batch Size {coil_batch_size}')
             print(f"Device: {device}")
             print(f'\tYANUFFT SENSE                      {torch.mean(torch.abs(kdata))} {torch.max(torch.abs(kdata))}')
             print(f'\tSigPy SENSE                        {torch.mean(torch.abs(kdata_sigpy))} {torch.max(torch.abs(kdata_sigpy))}')

@@ -7,7 +7,8 @@ if __name__ == "__main__":
     # Test the nufft and nufft_adjoint functions with fake data
     print("Testing NUFFT and NUFFT Adjoint...")
 
-    Nrun = 2 
+    Nrun = 2
+    coil_batch_size = None
     for run_number in range(Nrun):
     
         # Fake data
@@ -72,13 +73,13 @@ if __name__ == "__main__":
             end_event = torch.cuda.Event(enable_timing=True)
 
             start_event.record()
-            grid = yanufft.ops.SENSE.apply(coord, image, smaps)
+            grid = yanufft.ops.SENSE.apply(coord, image, smaps, coil_batch_size)
             end_event.record()
             torch.cuda.synchronize()  # Wait for all kernels to finish
             time_nufft = start_event.elapsed_time(end_event)  # Time in milliseconds
 
             start_event.record()
-            out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps)
+            out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps, coil_batch_size)
             end_event.record()
             torch.cuda.synchronize()  # Wait for all kernels to finish
             time_nufft_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds
@@ -174,7 +175,7 @@ if __name__ == "__main__":
             coord_sp = sp.from_pytorch(coord)
             dcf_sp = sp.from_pytorch(dcf)
 
-            sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=1)
+            sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=coil_batch_size)
             sense_adjoint = sense_op.H
 
             start_event = torch.cuda.Event(enable_timing=True)

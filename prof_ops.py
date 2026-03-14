@@ -10,12 +10,16 @@ if __name__ == "__main__":
     # Fake data
     N = 256
     Ncoils = 8
+    coil_batch_size = 2
+
 
     for ndim in [2,3]:
 
         if ndim == 3:
             image = torch.zeros((N,N,N)).to(torch.complex64)
-            image[64:-64,64:-64,64:-64] = 1.0
+            start = N // 4
+            end = 3 * N // 4
+            image[start:end, start:end, start:end] = 1.0 + 1.0j
             smaps = torch.ones((Ncoils,N,N,N),dtype=torch.complex64)
 
             # 3D Radial coordinates
@@ -44,7 +48,9 @@ if __name__ == "__main__":
         elif ndim == 2:
             
             image = torch.zeros((N,N)).to(torch.complex64)
-            image[64:-64,64:-64] = 1.0
+            start = N // 2
+            stop = 3 * N // 4
+            image[start:stop, start:stop] = 1.0  + 1.0j
             smaps = torch.ones((Ncoils,N,N),dtype=torch.complex64)
 
             # 2D Radial coordinates
@@ -94,7 +100,7 @@ if __name__ == "__main__":
                 with_stack=True          # Record source code lines
                 ) as prof:
                 
-                kdata = yanufft.ops.SENSE.apply(coord, image, smaps)
+                kdata = yanufft.ops.SENSE.apply(coord, image, smaps, coil_batch_size)
 
             print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=20))
 
@@ -109,7 +115,7 @@ if __name__ == "__main__":
                 with_stack=True          # Record source code lines
                 ) as prof:
                 
-                out_image = yanufft.ops.SENSEadjoint.apply(coord, kdata * dcf, smaps)
+                out_image = yanufft.ops.SENSEadjoint.apply(coord, kdata * dcf, smaps, coil_batch_size)
 
             print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=20))
             
