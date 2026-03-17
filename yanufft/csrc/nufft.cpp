@@ -157,17 +157,22 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     }
                 }
 
-                for(auto y = y0; y<= y1; ++y){
-                    float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
-                    if( chop ){
-                        wy *= ((float)(2 * (y % 2) - 1));
+                // Cache the kernel for y since it is reused across the x loop
+                float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+                for( int y = y0; y <= y1; ++y ) {
+                    cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
+                    if(chop) {
+                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
                     }
+                }
 
-                    for(auto x = x0; x<= x1; ++x){
-                        float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                        
-                        // Sum over batches reuse kernel weight 
-                        for(auto b = 0; b < Nbatch; ++b){
+                for(auto b = 0; b < Nbatch; ++b){
+                    for(auto y = y0; y<= y1; ++y){
+                        float wy = cached_kernel_y[y - y0]; // Reuse cached kernel value for y
+
+                        for(auto x = x0; x<= x1; ++x){
+                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                           
                             kdataA[b][idx] += w * inputA[b][y][x];
                         }
                         
@@ -239,21 +244,20 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                         cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
                     }
                 }
+                
+                for(auto b = 0; b < Nbatch; ++b){
+                    for(auto z = z0; z <= z1; ++z){
+                        float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
+                        if( chop ){
+                            wz *= ((float)(2 * (z % 2) - 1));
+                        }
 
-                for(auto z = z0; z <= z1; ++z){
-                    float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
-                    if( chop ){
-                        wz *= ((float)(2 * (z % 2) - 1));
-                    }
+                        for(auto y = y0; y<= y1; ++y){
+                            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
 
-                    for(auto y = y0; y<= y1; ++y){
-                        float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
-
-                        for(auto x = x0; x<= x1; ++x){
-                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                            
-                            // Sum over batches reuse kernel weight 
-                            for(auto b = 0; b < Nbatch; ++b){
+                            for(auto x = x0; x<= x1; ++x){
+                                float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                                                                
                                 kdataA[b][idx] += w * inputA[b][z][y][x];
                             }
                             
@@ -552,12 +556,25 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
             int nx_os = static_cast<int>(ceilf(nx * oversamp));
             int ny_os = static_cast<int>(ceilf(ny * oversamp));
 
+            // Precompute the apodization factors for each dimension and apply them to the grid
+            at::TensorOptions options = torch::TensorOptions().dtype(torch::kFloat32);
+            at::Tensor apod_tensor_x = torch::empty( {nx}, options);
+            at::Tensor apod_tensor_y = torch::empty( {ny}, options);
+            
+            auto winx = apod_tensor_x.accessor<float, 1>();
+            auto winy = apod_tensor_y.accessor<float, 1>();
+
+            for(int x = 0; x < nx; ++x) {
+                winx[x] = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
+            }
+            for(int y = 0; y < ny; ++y) {
+                winy[y] = scale_float * apodization_window_cpu(y, width, beta, ny, ny_os, chop);
+            }
+
             #pragma omp parallel for
             for(int y = 0; y < ny; ++y) {
-                float apod_y = apodization_window_cpu(y, width, beta, ny, ny_os, chop);
                 for(int x = 0; x < nx; ++x) {
-                    float apod_x = apod_y * scale_float * apodization_window_cpu(x, width, beta, nx, nx_os, chop);
-                    c10::complex<float>apod_total(apod_x, 0.0f);
+                    c10::complex<float>apod_total(winx[x] * winy[y], 0.0f);
                     for (int b = 0; b < nbatch; ++b) {
                         gridA[b][y][x] *= apod_total;
                     }
@@ -578,15 +595,35 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
             int ny_os = static_cast<int>(ceilf(ny * oversamp));
             int nz_os = static_cast<int>(ceilf(nz * oversamp));
             
+            auto options = torch::TensorOptions().dtype(torch::kFloat32);
+            
+            // Precompute the apodization factors for each dimension and apply them to the grid
+            at::Tensor apod_tensor_z = torch::empty( {nz}, options);
+            auto winz = apod_tensor_z.accessor<float, 1>();
+            for(int z = 0; z < nz; ++z) {
+                winz[z] = scale_float * apodization_window_cpu(z, width, beta, nz, nz_os, chop);
+            }
+
+            at::Tensor apod_tensor_y = torch::empty( {ny}, options);
+            auto winy = apod_tensor_y.accessor<float, 1>();
+            for(int y = 0; y < ny; ++y) {
+                winy[y] = apodization_window_cpu(y, width, beta, ny, ny_os, chop);
+            }
+
+            at::Tensor apod_tensor_x = torch::empty( {nx}, options);
+            auto winx = apod_tensor_x.accessor<float, 1>();
+            for(int x = 0; x < nx; ++x) {   
+                winx[x] = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
+            }
+
+
             #pragma omp parallel for
             for(int z = 0; z < nz; ++z) {
-                float apod_z = apodization_window_cpu(z, width, beta, nz, nz_os, chop);
                 for(int y = 0; y < ny; ++y) {
-                    float apod_y = apodization_window_cpu(y, width, beta, ny, ny_os, chop);
                     for(int x = 0; x < nx; ++x) {
-                        float apod_x = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
+                        c10::complex<float>apod_total(winx[x] * winy[y] * winz[z], 0.0f);
                         for (int b = 0; b < nbatch; ++b) {
-                            gridA[b][z][y][x] *= c10::complex<float>(apod_x * apod_y * apod_z * scale_float, 0.0f);
+                            gridA[b][z][y][x] *= apod_total;
                         }
                     }
                 }

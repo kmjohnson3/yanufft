@@ -262,9 +262,7 @@ __global__ void interpolation_kernel_2d(
     int y1 = static_cast<int>(floorf(ky + half_width_y));
    
     if( x0 < 0 || y0 < 0 || x1 >= Nx || y1 >= Ny ) {
-        for( int b=0; b < N_b; ++b) {
-            data[b][tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
-        }
+        data[b][tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
         return; // Out of bounds, skip this thread
     }
 

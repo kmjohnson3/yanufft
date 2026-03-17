@@ -2,78 +2,7 @@ import torch
 import yanufft
 import math
 
-
-def sample_isotropic_directions_torch(n_points, device='cpu'):
-    phi = torch.rand(n_points, device=device) * 2 * torch.pi  # Uniform in [0, 2π]
-    cos_theta = torch.rand(n_points, device=device) * 2 - 1   # Uniform in [-1, 1]
-    theta = torch.acos(cos_theta)                             # θ ∈ [0, π]
-
-    x = torch.sin(theta) * torch.cos(phi)
-    y = torch.sin(theta) * torch.sin(phi)
-    z = torch.cos(theta)
-
-    return torch.stack((x, y, z), dim=1)
-
-def sample_golden_angle_directions_torch(n_points, device='cpu'):
-    theta = torch.arange(n_points, device=device) * 2.399963229728653  # Golden angle in radians
-    
-    x = torch.sin(theta)
-    y = torch.cos(theta)
-    
-    return torch.stack((x, y), dim=1)
-
-def get_coordinates3D_radial(N, n_points, device='cpu'):
-    kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32, device=device)
-    direction = sample_isotropic_directions_torch(n_points, device=device)
-    coord = direction[:, None, :] * kr[None,:, None]
-
-    return coord.reshape(-1,3)  # Reshape to (Npts, 3)
-
-def get_coordinates2D_radial(N, n_points, device='cpu'):
-    kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32, device=device)
-    direction = sample_golden_angle_directions_torch(n_points, device=device)
-    coord = direction[:, None, :] * kr[None,:, None]
-
-    return coord.reshape(-1,2)  # Reshape to (Npts, 2)
-
-
-def get_data3D(N, Ncoils, n_points, device='cpu'):
-    image = torch.zeros((N,N,N), dtype=torch.complex64, device=device)
-    start = N // 4
-    stop = 3 * N // 4
-    image[start:stop,start:stop,start:stop] = 1.0
-    smaps = torch.ones((Ncoils,N,N,N),dtype=torch.complex64, device=device)
-
-    coord = get_coordinates3D_radial(N, n_points=n_points, device=device)
-
-    Npts = coord.shape[0]       
-
-    dcf = torch.ones((Npts,), dtype=torch.float32, device=device)
-    dcf = torch.sum(coord**2, dim=-1)
-
-    kdata = torch.ones((Npts,), dtype=torch.complex64, device=device)
-    Ntensor = torch.tensor([N,N,N], device=device)
-
-    return image, smaps, coord, dcf, kdata, Ntensor
-
-def get_data2D(N, Ncoils, n_points, device='cpu'):
-    image = torch.zeros((N,N), dtype=torch.complex64, device=device)
-    start = N // 4
-    stop = 3 * N // 4
-    image[start:stop,start:stop] = 1.0
-    smaps = torch.ones((Ncoils,N,N),dtype=torch.complex64, device=device)
-
-    coord = get_coordinates2D_radial(N, n_points=n_points, device=device)
-
-    Npts = coord.shape[0]       
-
-    dcf = torch.ones((Npts,), dtype=torch.float32, device=device)
-    dcf = torch.sum(coord**2, dim=-1)
-
-    kdata = torch.ones((Npts,), dtype=torch.complex64, device=device)
-    Ntensor = torch.tensor([N,N], device=device)
-
-    return image, smaps, coord, dcf, kdata, Ntensor
+import data_sim
 
 if __name__ == "__main__":
 
@@ -81,7 +10,7 @@ if __name__ == "__main__":
     print("Testing NUFFT and NUFFT Adjoint...")
 
     Nrun = 2
-    coil_batch_size = 1
+    coil_batch_size = None
     Ndims = 2
     N = 512
     Ncoils = 32
@@ -91,9 +20,9 @@ if __name__ == "__main__":
     
         # Fake data
         if Ndims == 2:
-            image, smaps, coord, dcf, kdata, Ntensor = get_data2D(N, Ncoils, n_points=N)
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data2D(N, Ncoils, n_points=N)
         else:
-            image, smaps, coord, dcf, kdata, Ntensor = get_data3D(N, Ncoils, n_points=N**2/20)
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data3D(N, Ncoils, n_points=N**2/20)
 
         if torch.cuda.is_available():
             devices = ["cuda", "cpu"]

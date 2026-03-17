@@ -1,6 +1,8 @@
 import os
+import data_sim
 import torch
 import yanufft
+import data_sim
 
 if __name__ == "__main__":
 
@@ -10,70 +12,15 @@ if __name__ == "__main__":
     # Fake data
     N = 256
     Ncoils = 8
-    coil_batch_size = 1
+    coil_batch_size = None
 
 
     for ndim in [2,3]:
 
         if ndim == 3:
-            image = torch.zeros((N,N,N)).to(torch.complex64)
-            start = N // 4
-            end = 3 * N // 4
-            image[start:end, start:end, start:end] = 1.0 + 1.0j
-            smaps = torch.ones((Ncoils,N,N,N),dtype=torch.complex64)
-
-            # 3D Radial coordinates
-            kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
-
-            def sample_isotropic_directions_torch(n_points, device='cpu'):
-                phi = torch.rand(n_points, device=device) * 2 * torch.pi  # Uniform in [0, 2π]
-                cos_theta = torch.rand(n_points, device=device) * 2 - 1   # Uniform in [-1, 1]
-                theta = torch.acos(cos_theta)                             # θ ∈ [0, π]
-
-                x = torch.sin(theta) * torch.cos(phi)
-                y = torch.sin(theta) * torch.sin(phi)
-                z = torch.cos(theta)
-
-                return torch.stack((x, y, z), dim=1)
-
-            n_points = 5000
-            direction = sample_isotropic_directions_torch(n_points)
-
-            print(f'direction shape: {direction.shape}')
-            print(f'kr shape: {kr.shape}')
-            coord = direction[:, None, :] * kr[None,:, None]
-
-            coord = coord.reshape(-1,3)  # Reshape to (Npts, 3)
-        
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data3D(N, Ncoils, n_points=N**2//20)
         elif ndim == 2:
-            
-            image = torch.zeros((N,N)).to(torch.complex64)
-            start = N // 2
-            stop = 3 * N // 4
-            image[start:stop, start:stop] = 1.0  + 1.0j
-            smaps = torch.ones((Ncoils,N,N),dtype=torch.complex64)
-
-            # 2D Radial coordinates
-            kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
-
-            n_points = N * 4
-            angles = torch.linspace(0, 2.0*torch.pi, n_points)
-            direction = torch.stack((torch.cos(angles), torch.sin(angles)), dim=1)
-
-            print(f'direction shape: {direction.shape}')
-            print(f'kr shape: {kr.shape}')
-            coord = direction[:, None, :] * kr[None,:, None]
-
-            coord = coord.reshape(-1,2)  # Reshape to (Npts, 2)
-
-
-        Npts = coord.shape[0]       
-
-        dcf = torch.ones((Npts,), dtype=torch.float32)
-        #dcf = torch.sum(coord**2, dim=-1)
-
-        kdata = torch.ones((Npts,)).to(torch.complex64)
-        Ntensor = torch.tensor([N for _ in range(ndim)], dtype=torch.int32)
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data2D(N, Ncoils, n_points=N)
 
         if torch.cuda.is_available():
             devices = ["cuda", "cpu"]
