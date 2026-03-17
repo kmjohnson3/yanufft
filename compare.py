@@ -8,7 +8,7 @@ if __name__ == "__main__":
 
     # Fake data
     N = 256
-    Ncoils = 1
+    Ncoils = 5
     coil_batch_size = None
 
     # Benchmarking for rough comparisons
@@ -26,7 +26,7 @@ if __name__ == "__main__":
             start = N // 4
             end = 3 * N // 4
             image[start:end, start:end, start:end] = 1.0 + 1.0j
-            smaps = torch.randn((Ncoils,N,N,N),dtype=torch.complex64)
+            smaps = torch.ones((Ncoils,N,N,N),dtype=torch.complex64)
 
             # 3D Radial coordinates
             kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
@@ -57,7 +57,7 @@ if __name__ == "__main__":
             start = N // 4
             stop = 3 * N // 4
             image[start:stop, start:stop] = 1.0  + 1.0j
-            smaps = torch.randn((Ncoils,N,N),dtype=torch.complex64)
+            smaps = torch.ones((Ncoils,N,N),dtype=torch.complex64)
 
             # 2D Radial coordinates
             kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)

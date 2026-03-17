@@ -79,9 +79,11 @@ __global__ void gridding_kernel_2d(
     const float half_width_x, const float half_width_y, 
     const float beta, const float kernel_norm) {
 
-    // Get the point
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N_k) return;
+    // Get the point and batch
+    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (global_tid >= N_b * N_k) return;
+    const int b   = global_tid / N_k;
+    const int tid = global_tid % N_k;
 
     // K-space coordinates
     float ky = k_coords[tid][0];
@@ -121,25 +123,24 @@ __global__ void gridding_kernel_2d(
     //
     //  Add the point to the grid
     //
-    for (int b = 0; b < N_b; ++b) {
 
-        #pragma unroll
-        for( int y = y0; y <= y1; ++y ) {
-            float wy = cached_kernel_y[y - y0];
+    // Data point for this thread
+    c10::complex<float> data_val = data[b][tid];
 
-            for( int x = x0; x <= x1; ++x ) {
-                
-                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+    #pragma unroll
+    for( int y = y0; y <= y1; ++y ) {
+        float wy = cached_kernel_y[y - y0];
+
+        for( int x = x0; x <= x1; ++x ) {
             
-                // Data point for this thread
-                c10::complex<float> data_val = data[b][tid];
+            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
-                // ATOMIC ADD: Multiple threads might write to the same grid location
-                atomicAdd(reinterpret_cast<float*>(&grid[b][y][x]), data_val.real() * wx);
-                atomicAdd(reinterpret_cast<float*>(&grid[b][y][x]) + 1, data_val.imag() * wx);
-            }
+            // ATOMIC ADD: Multiple threads might write to the same grid location
+            atomicAdd(reinterpret_cast<float*>(&grid[b][y][x]), data_val.real() * wx);
+            atomicAdd(reinterpret_cast<float*>(&grid[b][y][x]) + 1, data_val.imag() * wx);
         }
     }
+
     
 }
 
@@ -153,9 +154,11 @@ __global__ void gridding_kernel_3d(
     const float half_width_x, const float half_width_y, const float half_width_z,
     const float beta, const float kernel_norm) {
 
-    // Get the point
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N_k) return;
+    // Get the point and batch
+    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (global_tid >= N_b * N_k) return;
+    const int b   = global_tid / N_k;
+    const int tid = global_tid % N_k;
 
     // K-space coordinates
     float kz = k_coords[tid][0];
@@ -203,30 +206,30 @@ __global__ void gridding_kernel_3d(
         }
     }
 
-    for (int b = 0; b < N_b; ++b) {
-        //
-        //  Add the point to the grid
-        // 
-        #pragma unroll
-        for( int z = z0; z <= z1; ++z ) {
-            float wz = cached_kernel_z[z - z0];
+
+    // Data point for this thread
+    c10::complex<float> data_val = data[b][tid];
+
+    //
+    //  Add the point to the grid
+    // 
+    #pragma unroll
+    for( int z = z0; z <= z1; ++z ) {
+        float wz = cached_kernel_z[z - z0];
+        
+        for( int y = y0; y <= y1; ++y ) {
+            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
             
-            for( int y = y0; y <= y1; ++y ) {
-                float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
-                
-                for( int x = x0; x <= x1; ++x ) {        
-                    float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                
-                    // Data point for this thread
-                    c10::complex<float> data_val = data[b][tid];
-    
-                    // ATOMIC ADD: Multiple threads might write to the same grid location
-                    atomicAdd(reinterpret_cast<float*>(&grid[b][z][y][x]), data_val.real() * wx);
-                    atomicAdd(reinterpret_cast<float*>(&grid[b][z][y][x]) + 1, data_val.imag() * wx);
-                }
+            for( int x = x0; x <= x1; ++x ) {        
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+
+                // ATOMIC ADD: Multiple threads might write to the same grid location
+                atomicAdd(reinterpret_cast<float*>(&grid[b][z][y][x]), data_val.real() * wx);
+                atomicAdd(reinterpret_cast<float*>(&grid[b][z][y][x]) + 1, data_val.imag() * wx);
             }
         }
     }
+    
 }
 
 
@@ -240,9 +243,11 @@ __global__ void interpolation_kernel_2d(
     const float half_width_x, const float half_width_y,
     const float beta, const float kernel_norm) {
 
-    // Get the point
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N_k) return;
+    // Get the point and batch
+    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (global_tid >= N_b * N_k) return;
+    const int b   = global_tid / N_k;
+    const int tid = global_tid % N_k;
 
     // K-space coordinates
     float ky = k_coords[tid][0];
@@ -282,29 +287,24 @@ __global__ void interpolation_kernel_2d(
         }
     }
     
-    for( int b=0; b < N_b; ++b) {
-        c10::complex<float> accumulated_value(0.0f, 0.0f); // Initialize data value to zero
-        //
-        //  Gather data from the grid
-        // 
-        #pragma unroll
-        for( int y = y0; y <= y1; ++y ) {
-            float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, beta);
-            if(chop) {
-                wy *= get_chop_sign(y); // Apply chop
-            }
-        
-            for( int x = x0; x <= x1; ++x ) {
-                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
 
-                    accumulated_value += grid[b][y][x] * wx;
-                
-            }
+    c10::complex<float> accumulated_value(0.0f, 0.0f); // Initialize data value to zero
+    //
+    //  Gather data from the grid
+    // 
+    #pragma unroll
+    for( int y = y0; y <= y1; ++y ) {
+        float wy = cached_kernel_y[y - y0];
+
+        for( int x = x0; x <= x1; ++x ) {
+            float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+
+                accumulated_value += grid[b][y][x] * wx;
+            
         }
-        data[b][tid] = accumulated_value;
     }
-
-
+    data[b][tid] = accumulated_value;
+    
 }
 
 
@@ -318,9 +318,11 @@ __global__ void interpolation_kernel_3d(
     const float half_width_x, const float half_width_y, const float half_width_z,
     const float beta, const float kernel_norm) {
 
-    // Get the point
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N_k) return;
+    // Get the point and batch
+    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (global_tid >= N_b * N_k) return;
+    const int b   = global_tid / N_k;
+    const int tid = global_tid % N_k;
 
     // K-space coordinates
     float kz = k_coords[tid][0];
@@ -338,9 +340,7 @@ __global__ void interpolation_kernel_3d(
     int z1 = static_cast<int>(floorf(kz + half_width_z));
     
     if( x0 < 0 || y0 < 0 || z0 < 0 || x1 >= Nx || y1 >= Ny || z1 >= Nz ) {
-        for( int b=0; b < N_b; ++b) {
-            data[b][tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
-        }
+        data[b][tid] = c10::complex<float>(0.0f, 0.0f); // Initialize data value to zero
         return; // Out of bounds, skip this thread
     }
      
@@ -374,29 +374,27 @@ __global__ void interpolation_kernel_3d(
             cached_kernel_z[z - z0] *= get_chop_sign(z); // Apply chop
         }
     }
-
     
-    for (int b = 0; b < N_b; ++b) {
-        c10::complex<float>accumulated_value(0.0f, 0.0f); // Initialize data value to zero
-        
-        #pragma unroll
-        for( int z = z0; z <= z1; ++z ) {
-        
-            float wz = cached_kernel_z[z - z0]; // Reuse cached kernel value for z
-     
-            for( int y = y0; y <= y1; ++y ) {
+    c10::complex<float>accumulated_value(0.0f, 0.0f); // Initialize data value to zero
+    
+    #pragma unroll
+    for( int z = z0; z <= z1; ++z ) {
+    
+        float wz = cached_kernel_z[z - z0]; // Reuse cached kernel value for z
+    
+        for( int y = y0; y <= y1; ++y ) {
 
-                float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
+            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
 
-                for( int x = x0; x <= x1; ++x ) {
-                
-                    float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                    accumulated_value += grid[b][z][y][x] * wx;
-                }
+            for( int x = x0; x <= x1; ++x ) {
+            
+                float wx = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                accumulated_value += grid[b][z][y][x] * wx;
             }
         }
-        data[b][tid] = accumulated_value;
     }
+    data[b][tid] = accumulated_value;
+    
 
 }
 
@@ -434,8 +432,9 @@ at::Tensor nufft_gridding_cuda(
     // Number of points
     const int N_b = kdata.size(0);
     const int N_k = kdata.size(1);
+    const int N_total = N_b * N_k;
     const int threads = 256;
-    const int blocks = (N_k + threads - 1) / threads;
+    const int blocks = (N_total + threads - 1) / threads;
 
     switch (N_dim) {
 
@@ -702,11 +701,13 @@ at::Tensor nufft_interpolation_cuda(
     // Allocate grid to contain the kspace data
     const int N_b = grid.size(0);
     const int N_k = coords.size(0);
+    const int N_total = N_b * N_k;
+
     at::Tensor kdata = torch::zeros( {N_b, N_k}, grid.options());
 
     // Number of points
     const int threads = 256;
-    const int blocks = (N_k + threads - 1) / threads;
+    const int blocks = (N_total + threads - 1) / threads;
 
     switch (N_dim) {
 
