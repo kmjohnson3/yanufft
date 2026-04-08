@@ -24,7 +24,7 @@ if __name__ == "__main__":
     for ndim in [3,2]:
         
         if ndim == 3:
-            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data3D(N, Ncoils, n_points=N**2//20)
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data3D(N, Ncoils, n_points=N**2//5)
         elif ndim == 2:
             image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data2D(N, Ncoils, n_points=N)
 

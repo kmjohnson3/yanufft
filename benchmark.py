@@ -10,7 +10,7 @@ if __name__ == "__main__":
     print("Testing NUFFT and NUFFT Adjoint...")
 
     Nrun = 2
-    coil_batch_size = None
+    coil_batch_size = 1
     Ndims = 2
     N = 512
     Ncoils = 32
@@ -49,13 +49,13 @@ if __name__ == "__main__":
             end_event = torch.cuda.Event(enable_timing=True)
 
             start_event.record()
-            grid = yanufft.ops.SENSE.apply(coord, image, smaps, coil_batch_size)
+            grid = yanufft.ops.SENSE.apply(coord, image, smaps)
             end_event.record()
             torch.cuda.synchronize()  # Wait for all kernels to finish
             time_nufft = start_event.elapsed_time(end_event)  # Time in milliseconds
 
             start_event.record()
-            out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps, coil_batch_size)
+            out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps)
             end_event.record()
             torch.cuda.synchronize()  # Wait for all kernels to finish
             time_nufft_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds

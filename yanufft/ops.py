@@ -21,6 +21,28 @@ __all__ = [
     "nufft_interpolation"
 ]
 
+class TransformConfig:
+    def __init__(self, 
+                 oversamp: float=1.25, 
+                 width: int=4, 
+                 beta: float=None,
+                 dims: int=2,
+                 grid_in_dim: list=None,
+                 fft_in_dim: list=None,
+                 coil_batch_size: int=1 
+                 ):
+        self.oversamp = oversamp
+        self.width = width
+        self.beta = math.pi * (((width / oversamp) * (oversamp - 0.5)) ** 2 - 0.8) ** 0.5 if beta is None else beta
+        self.dims = dims
+
+        # Sets whether dimensions are gridded and interpolated
+        self.grid_in_dim =  [True for _ in range(dims)] if grid_in_dim is None else grid_in_dim
+        self.fft_in_dim = [True for _ in range(dims)] if fft_in_dim is None else fft_in_dim
+        
+        # Algorithmic and memory parameters
+        self.coil_batch_size = coil_batch_size
+
 
 def apodize_compiled(input: Tensor, width: float, beta: float, oversamp: float, chop: bool, scale: float=1.0):
 
@@ -29,6 +51,7 @@ def apodize_compiled(input: Tensor, width: float, beta: float, oversamp: float, 
         return torch.ops.yanufft.apodize.default(input, width, beta, oversamp, chop, scale)
     else:
         raise TypeError("Unsupported input type. Expected complex tensors.")
+
 
 def nufft_gridding(input: Tensor, coord: Tensor, os_shape: Tensor, width: float, beta: float, chop: bool) -> Tensor:
 
@@ -462,6 +485,7 @@ def _scale_coord(coord, shape, oversamp):
 def _get_oversamp_shape(shape, ndim, oversamp):
     return list(shape)[:-ndim] + [math.ceil(oversamp * i) for i in shape[-ndim:]]
 
+
 def _apodize(input, ndim, oversamp, width, beta, chop=False, scale=1.0):
     
     output = input
@@ -654,19 +678,20 @@ class NUFFTadjoint(torch.autograd.Function):
 
 class SENSEadjoint(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, coord, y, smaps, batch_size=1):
+    def forward(ctx, coord, y, smaps, config=None):
         
         # Get the number of batches
         ncoils = smaps.shape[0]
-        batch_size = batch_size if batch_size is not None else ncoils
+        if config is None:
+            config = TransformConfig()
 
-        ctx.save_for_backward(coord, y, smaps, batch_size)
+        ctx.save_for_backward(coord, y, smaps, config)
         
         # NUFFT Operators
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord, batch_size)
+            A = Sense_op2D(smaps, coord, config.coil_batch_size)
         else:
-            A = Sense_op3D(smaps, coord, batch_size)
+            A = Sense_op3D(smaps, coord, config.coil_batch_size)
 
         # Adjoint NUFFT
         output = A.adjoint(y)
@@ -678,13 +703,13 @@ class SENSEadjoint(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Get saved tensors
-        coord, y, smaps, batch_size = ctx.saved_tensors
+        coord, y, smaps, config = ctx.saved_tensors
 
         # NUFFT Operators
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord, batch_size)
+            A = Sense_op2D(smaps, coord, config.coil_batch_size)
         else:   
-            A = Sense_op3D(smaps, coord, batch_size)
+            A = Sense_op3D(smaps, coord, config.coil_batch_size)
 
         # Gradient of coordinates        
         grad_input = A.backward_adjoint(y, grad_output)      # (klength, 2)
@@ -697,25 +722,31 @@ class SENSEadjoint(torch.autograd.Function):
 
 class SENSE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, coord, im, smaps, batch_size=1):
+    def forward(ctx, coord, im, smaps, config=None):
+
         """
 
-        :param coord: Tensor (total pts, ndim). need to be on gpu
-        :param im: Tensor (xres, yres, zres). need to be on gpu
-        :param smaps: Tensor (c, xres, yres, zres). can be on cpu
-        :return: kdata, tensor of (c, total pts) on gpu
-        """
+        SENSE forward operator for 3D or 2D NUFFT. Use stacked SENSE for stacks of 2D NUFFTS
+        
+        Args:     
+            coord (Tensor): k-Space coordinates of shape (total pts, ndim)
+            im (Tensor): Image (xres, yres, zres). 
+            smaps (Tensor): Sensitivity maps (c, xres, yres, zres)
 
+        Returns: 
+            :Tensor: kdata, tensor of (c, total pts)
+        """
+        if config is None:
+            config = TransformConfig()
         ncoils = smaps.shape[0]
-        batch_size = batch_size if batch_size is not None else ncoils
 
-        ctx.save_for_backward(coord, im, smaps, batch_size)
+        ctx.save_for_backward(coord, im, smaps, config)
         
         # Create the operator
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord, batch_size)
+            A = Sense_op2D(smaps, coord, config.coil_batch_size)
         else:
-            A = Sense_op3D(smaps, coord, batch_size)
+            A = Sense_op3D(smaps, coord, config.coil_batch_size)
 
         # Apply forward NUFFT
         output = A.forward(im)
@@ -728,13 +759,13 @@ class SENSE(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Unpack saved tensors
-        coord, im, smaps, batch_size = ctx.saved_tensors
+        coord, im, smaps, config = ctx.saved_tensors
 
         # Create the operator
         if coord.shape[-1] == 2:
-            A = Sense_op2D(smaps, coord, batch_size)
+            A = Sense_op2D(smaps, coord, config.coil_batch_size)
         else: 
-            A = Sense_op3D(smaps, coord, batch_size)
+            A = Sense_op3D(smaps, coord, config.coil_batch_size)
 
         # Gradient coordinates
         grad_input = A.backward_forward(im, grad_output)
@@ -858,7 +889,6 @@ class Sense_op3D():
         return grad
 
 
-
 class Sense_op2D():
     def __init__(self, smaps: Tensor, coord: Tensor, batch_size: int=1):
         self.torch_dtype = torch.float32
@@ -963,7 +993,6 @@ class Sense_op2D():
             grad[:, 1] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
 
         return grad
-
 
 
 class Nufft_op3D():

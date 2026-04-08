@@ -1,6 +1,7 @@
-import os
-import torch
 import glob
+import os
+
+import torch
 
 from setuptools import find_packages, setup
 
@@ -45,12 +46,11 @@ def get_extensions():
         extra_compile_args["nvcc"].append("-g")
         extra_link_args.extend(["-O0", "-g"])
 
-    this_dir = os.path.dirname(os.path.curdir)
-    extensions_dir = os.path.join(this_dir, library_name, "csrc")
-    sources = list(glob.glob(os.path.join(extensions_dir, "*.cpp")))
+    extensions_dir = os.path.join(library_name, "csrc")
+    sources = sorted(glob.glob(os.path.join(extensions_dir, "*.cpp")))
 
     extensions_cuda_dir = os.path.join(extensions_dir, "cuda")
-    cuda_sources = list(glob.glob(os.path.join(extensions_cuda_dir, "*.cu")))
+    cuda_sources = sorted(glob.glob(os.path.join(extensions_cuda_dir, "*.cu")))
 
     if use_cuda:
         sources += cuda_sources
@@ -69,15 +69,8 @@ def get_extensions():
 
 
 setup(
-    name=library_name,
-    version="0.0.1",
     packages=find_packages(),
     ext_modules=get_extensions(),
-    install_requires=["torch"],
-    description="NUFFT backend ops",
-    long_description=open("README.md").read(),
-    long_description_content_type="text/markdown",
-    url="",
     cmdclass={"build_ext": BuildExtension},
     options={"bdist_wheel": {"py_limited_api": "cp39"}} if py_limited_api else {},
 )
