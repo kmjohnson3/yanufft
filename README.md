@@ -31,3 +31,15 @@ While these are great and often useful packages, they make some tradeoff for per
 Some simple benchmarking from [benchmark.py](benchmark.py) from early code versions (no toplitz, no coil batching). The gains are particularly evident for CPU versions but CUDA gains are also evident (~4-8x). 
 
 ![Benchmark Results](images/BENCHMARK.png)
+
+## Installation
+
+# Install UV
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Set project directory (in case your source code is a slow network mount)
+export UV_PROJECT_ENVIRONMENT=/tmp/yanufft
+
+# Suggested install for benchmark (adds sigpy and torchkbnufft) uses managed python in case python-dev is not installed
+uv sync --extra benchmark --managed-python
+uv build 

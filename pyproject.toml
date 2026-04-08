@@ -3,8 +3,14 @@ requires = [
     "setuptools",
     "torch",
     "numpy",
+    "wheel",
+    "ninja"
 ]
 build-backend = "setuptools.build_meta"
+
+[tool.uv]
+# Ensures uv manages the python version for you automatically
+managed = true
 
 [tool.uv.sources]
 torch = [
@@ -32,13 +38,19 @@ name = "yanufft"
 version = "0.1.0"
 description = "NUFFT backend ops"
 readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = "==3.12.*"
 dependencies = [
-    "h5py>=3.16.0",
-    "matplotlib>=3.10.8",
-    "numpy>=2.4.4",
+    "tcl>=0.2",
     "torch>=2.11.0",
     "torchvision>=0.26.0",
 ]
 
 [project.optional-dependencies]
-dev = ["sigpy", "cupy-cuda13x", "torchkbnufft"]
+benchmark = [
+  "sigpy", 
+  "cupy-cuda13x", 
+  "torchkbnufft", 
+  "matplotlib>=3.10.8",
+  "h5py>=3.16.0",
+  "numpy>=2.4.4",
+]

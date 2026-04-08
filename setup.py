@@ -41,6 +41,7 @@ def get_extensions():
             "-O3" if not debug_mode else "-O0",
         ],
     }
+
     if debug_mode:
         extra_compile_args["cxx"].append("-g")
         extra_compile_args["nvcc"].append("-g")
@@ -49,8 +50,10 @@ def get_extensions():
     extensions_dir = os.path.join(library_name, "csrc")
     sources = sorted(glob.glob(os.path.join(extensions_dir, "*.cpp")))
 
+
     extensions_cuda_dir = os.path.join(extensions_dir, "cuda")
     cuda_sources = sorted(glob.glob(os.path.join(extensions_cuda_dir, "*.cu")))
+
 
     if use_cuda:
         sources += cuda_sources
