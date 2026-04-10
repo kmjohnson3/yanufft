@@ -41,5 +41,5 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 export UV_PROJECT_ENVIRONMENT=/tmp/yanufft
 
 # Suggested install for benchmark (adds sigpy and torchkbnufft) uses managed python in case python-dev is not installed
-uv sync --extra benchmark --managed-python
+uv sync --extra benchmark --managed-python --system-certs
 uv build 
