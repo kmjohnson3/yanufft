@@ -8,47 +8,22 @@ requires = [
 ]
 build-backend = "setuptools.build_meta"
 
-[tool.uv]
-# Ensures uv manages the python version for you automatically
-managed = true
-
-[tool.uv.sources]
-torch = [
-  { index = "pytorch-cpu", marker = "sys_platform != 'linux'" },
-  { index = "pytorch-cu130", marker = "sys_platform == 'linux'" },
-]
-torchvision = [
-  { index = "pytorch-cpu", marker = "sys_platform != 'linux'" },
-  { index = "pytorch-cu130", marker = "sys_platform == 'linux'" },
-]
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
-explicit = true
-
 
 [project]
 name = "yanufft"
 version = "0.1.0"
 description = "NUFFT backend ops"
 readme = { file = "README.md", content-type = "text/markdown" }
-requires-python = "==3.12.*"
 dependencies = [
     "torch"
 ]
 
 [project.optional-dependencies]
 benchmark = [
-  "sigpy", 
-  "cupy-cuda13x", 
+  "sigpy @ git+https://github.com/mikgroup/sigpy.git",
+  "cupy", 
   "torchkbnufft", 
-  "matplotlib>=3.10.8",
-  "h5py>=3.16.0",
-  "numpy>=2.4.4",
+  "matplotlib",
+  "h5py",
+  "numpy"
 ]

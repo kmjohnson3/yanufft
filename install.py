@@ -18,11 +18,19 @@ else:
     torch_spec = f"torch=={torch_version}+cpu"
 
 print(f"Installing {torch_spec} from {index_url}")
-subprocess.check_call([
-    sys.executable, "-m", "pip", "install",
-    torch_spec,
-    "--index-url", index_url,
-])
+command = f"{sys.executable} -m pip install {torch_spec} --index-url {index_url}"
+print(f"Running command: {command}")
+subprocess.check_call(
+    command,
+    shell=True,
+    executable='/bin/bash'
+)
 
 # Now install the rest of the project
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-e", ".", "--no-build-isolation"])
+command = f"{sys.executable} -m pip install -e . --no-build-isolation "
+print(f"Running command: {command}")
+subprocess.check_call(
+    command,
+    shell=True,
+    executable='/bin/bash'
+)
