@@ -180,7 +180,7 @@ def nufft(input, coord, oversamp=1.25, width=4):
 
     # Apodize
     #_apodize(output, ndim, oversamp, width, beta, True)
-    scale = 1./torch.prod(torch.tensor(input.shape[-ndim:])) ** 0.5
+    scale = 1./math.prod(input.shape[-ndim:]) ** 0.5
     apodize_compiled(output, width, beta, oversamp, True, scale)
 
     # Zero-pad
@@ -979,7 +979,7 @@ class Nufft_op3D():
         self.nx = image_shape[-3]
 
         # For batching, set to total images is None is passed
-        total_images = torch.prod(torch.tensor(image_shape[:-3])) 
+        total_images = math.prod(image_shape[:-3]) 
         self.batch_size = batch_size if batch_size is not None else total_images
 
         # Get Image shape
@@ -1074,7 +1074,7 @@ class Nufft_op2D():
         self.nx = image_shape[-1]
 
         # For batching, set to total images is None is passed
-        total_images = torch.prod(torch.tensor(image_shape[:-2])) 
+        total_images = math.prod(image_shape[:-2])
         self.batch_size = batch_size if batch_size is not None else total_images
 
         # Get Image shape

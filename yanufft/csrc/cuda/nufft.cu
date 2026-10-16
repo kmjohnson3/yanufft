@@ -1,6 +1,9 @@
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <ATen/Operators.h>
+
 #include <torch/all.h>
 #include <torch/library.h>
 
@@ -80,10 +83,10 @@ __global__ void gridding_kernel_2d(
     const float beta, const float kernel_norm) {
 
     // Get the point and batch
-    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (global_tid >= N_b * N_k) return;
-    const int b   = global_tid / N_k;
-    const int tid = global_tid % N_k;
+    const int64_t b   = global_tid / N_k;
+    const int64_t tid = global_tid % N_k;
 
     // K-space coordinates
     float ky = k_coords[tid][0];
@@ -155,10 +158,10 @@ __global__ void gridding_kernel_3d(
     const float beta, const float kernel_norm) {
 
     // Get the point and batch
-    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (global_tid >= N_b * N_k) return;
-    const int b   = global_tid / N_k;
-    const int tid = global_tid % N_k;
+    const int64_t b   = global_tid / N_k;
+    const int64_t tid = global_tid % N_k;
 
     // K-space coordinates
     float kz = k_coords[tid][0];
@@ -244,10 +247,10 @@ __global__ void interpolation_kernel_2d(
     const float beta, const float kernel_norm) {
 
     // Get the point and batch
-    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (global_tid >= N_b * N_k) return;
-    const int b   = global_tid / N_k;
-    const int tid = global_tid % N_k;
+    const int64_t b   = global_tid / N_k;
+    const int64_t tid = global_tid % N_k;
 
     // K-space coordinates
     float ky = k_coords[tid][0];
@@ -317,10 +320,10 @@ __global__ void interpolation_kernel_3d(
     const float beta, const float kernel_norm) {
 
     // Get the point and batch
-    const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (global_tid >= N_b * N_k) return;
-    const int b   = global_tid / N_k;
-    const int tid = global_tid % N_k;
+    const int64_t b   = global_tid / N_k;
+    const int64_t tid = global_tid % N_k;
 
     // K-space coordinates
     float kz = k_coords[tid][0];
@@ -426,13 +429,17 @@ at::Tensor nufft_gridding_cuda(
     // TORCH_CHECK(N.device().is_cuda(), "NUFFT::Gridding Only GPU tensors supported - N is not on GPU");
     TORCH_CHECK(N.dim() == 1, "NUFFT::Gridding Expected 1D tensor for image size");
     TORCH_CHECK(N.size(0) == 3 || N.size(0) == 2, "NUFFT::Gridding Expected size to be 2D or 3D");
-    
+
+    // Multidevice guard to ensure that the correct device is used for the kernel launch
+    const c10::cuda::OptionalCUDAGuard device_guard(kdata.device());
+    auto stream = c10::cuda::getCurrentCUDAStream();
+
     // Number of points
-    const int N_b = kdata.size(0);
-    const int N_k = kdata.size(1);
-    const int N_total = N_b * N_k;
-    const int threads = 256;
-    const int blocks = (N_total + threads - 1) / threads;
+    const int64_t N_b = kdata.size(0);
+    const int64_t N_k = kdata.size(1);
+    const int64_t N_total = N_b * N_k;
+    const int64_t threads = 256;
+    const int64_t blocks = (N_total + threads - 1) / threads;
 
     switch (N_dim) {
 
@@ -452,7 +459,7 @@ at::Tensor nufft_gridding_cuda(
 
             // Launch the kernel    
             if( chop ){
-                gridding_kernel_2d<true><<<blocks, threads>>>(
+                gridding_kernel_2d<true><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
@@ -462,7 +469,7 @@ at::Tensor nufft_gridding_cuda(
                     beta, kernel_norm
                 );    
             } else {
-                gridding_kernel_2d<false><<<blocks, threads>>>(
+                gridding_kernel_2d<false><<<blocks, threads, 0, stream>>>(  
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
@@ -496,7 +503,7 @@ at::Tensor nufft_gridding_cuda(
 
             // Launch the kernel
             if( chop ){
-                gridding_kernel_3d<true><<<blocks, threads>>>(
+                gridding_kernel_3d<true><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 4, torch::RestrictPtrTraits>(),
@@ -506,7 +513,7 @@ at::Tensor nufft_gridding_cuda(
                     beta, kernel_norm
                 );    
             }else{
-                gridding_kernel_3d<false><<<blocks, threads>>>(
+                gridding_kernel_3d<false><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 4, torch::RestrictPtrTraits>(),
@@ -603,6 +610,10 @@ void apodize_cuda(torch::Tensor output, double width, double beta, double oversa
     TORCH_CHECK(output.dtype() == torch::kComplexFloat, "Only complex float32 tensors supported");
     TORCH_CHECK(output.dim() == 4 || output.dim() == 3, "Expected 2D or 3D tensor for apodization (Nbatchs, Nz, Ny, Nx) or (Nbatchs, Ny, Nx)");
 
+    // Multidevice guard to ensure that the correct device is used for the kernel launch
+    const c10::cuda::OptionalCUDAGuard device_guard(output.device());
+    auto stream = c10::cuda::getCurrentCUDAStream();
+
     int N_dim = output.dim();
 
     switch(N_dim){
@@ -624,7 +635,7 @@ void apodize_cuda(torch::Tensor output, double width, double beta, double oversa
                 (ny + threadsPerBlock.y - 1) / threadsPerBlock.y
             );
 
-            apodization_kernel2<<<numBlocks, threadsPerBlock>>>(
+            apodization_kernel2<<<numBlocks, threadsPerBlock, 0, stream>>>(
                 output.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
                 width, beta,
                 nb, nx, ny,
@@ -654,7 +665,7 @@ void apodize_cuda(torch::Tensor output, double width, double beta, double oversa
                 (nz + threadsPerBlock.z - 1) / threadsPerBlock.z
             );
 
-            apodization_kernel3<<<numBlocks, threadsPerBlock>>>(
+            apodization_kernel3<<<numBlocks, threadsPerBlock, 0, stream>>>(
                 output.packed_accessor32<c10::complex<float>, 4, torch::RestrictPtrTraits>(),
                 width, beta,
                 nb, nx, ny, nz,
@@ -692,6 +703,10 @@ at::Tensor nufft_interpolation_cuda(
     TORCH_CHECK(coords.dtype() == torch::kFloat, "NUFFT::Gridding Only float32 tensors supported");
     TORCH_CHECK(coords.dim() == 2, "NUFFT::Gridding Expected 2D tensor for coordinates");
     TORCH_CHECK(coords.size(1) == 3 || coords.size(1) == 2, "NUFFT::Gridding Expected coordinate tensor of size (N, 3) or (N, 2)");
+    
+    // Multidevice guard to ensure that the correct device is used for the kernel launch
+    const c10::cuda::OptionalCUDAGuard device_guard(grid.device());
+    auto stream = c10::cuda::getCurrentCUDAStream();
 
     // Get the number of dimensions to switch between 2D and 3D kernels
     const int N_dim = coords.size(1);
@@ -723,7 +738,7 @@ at::Tensor nufft_interpolation_cuda(
 
             // Launch the kernel    
             if (chop){
-                interpolation_kernel_2d<true><<<blocks, threads>>>(
+                interpolation_kernel_2d<true><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
@@ -733,7 +748,7 @@ at::Tensor nufft_interpolation_cuda(
                     beta, kernel_norm
                 );  
             } else {
-                interpolation_kernel_2d<false><<<blocks, threads>>>(
+                interpolation_kernel_2d<false><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 3, torch::RestrictPtrTraits>(),
@@ -765,7 +780,7 @@ at::Tensor nufft_interpolation_cuda(
 
             // Launch the kernel
             if(chop){
-                interpolation_kernel_3d<true><<<blocks, threads>>>(
+                interpolation_kernel_3d<true><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 4, torch::RestrictPtrTraits>(),
@@ -775,7 +790,7 @@ at::Tensor nufft_interpolation_cuda(
                     beta, kernel_norm
                 );  
             } else {
-                interpolation_kernel_3d<false><<<blocks, threads>>>(
+                interpolation_kernel_3d<false><<<blocks, threads, 0, stream>>>(
                     coords.packed_accessor32<float, 2, torch::RestrictPtrTraits>(),
                     kdata.packed_accessor32<c10::complex<float>, 2, torch::RestrictPtrTraits>(),
                     grid.packed_accessor32<c10::complex<float>, 4, torch::RestrictPtrTraits>(),
