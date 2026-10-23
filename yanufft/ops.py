@@ -660,7 +660,9 @@ class SENSEadjoint(torch.autograd.Function):
         ncoils = smaps.shape[0]
         batch_size = batch_size if batch_size is not None else ncoils
 
-        ctx.save_for_backward(coord, y, smaps, batch_size)
+        # batch_size is an int, which save_for_backward does not take
+        ctx.save_for_backward(coord, y, smaps)
+        ctx.batch_size = batch_size
         
         # NUFFT Operators
         if coord.shape[-1] == 2:
@@ -678,7 +680,8 @@ class SENSEadjoint(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Get saved tensors
-        coord, y, smaps, batch_size = ctx.saved_tensors
+        coord, y, smaps = ctx.saved_tensors
+        batch_size = ctx.batch_size
 
         # NUFFT Operators
         if coord.shape[-1] == 2:
@@ -692,7 +695,7 @@ class SENSEadjoint(torch.autograd.Function):
         # Gradient of k-space
         grad_input_y = A.forward(grad_output)
         
-        return grad_input, grad_input_y, None
+        return grad_input, grad_input_y, None, None
 
 
 class SENSE(torch.autograd.Function):
@@ -709,7 +712,9 @@ class SENSE(torch.autograd.Function):
         ncoils = smaps.shape[0]
         batch_size = batch_size if batch_size is not None else ncoils
 
-        ctx.save_for_backward(coord, im, smaps, batch_size)
+        # batch_size is an int, which save_for_backward does not take
+        ctx.save_for_backward(coord, im, smaps)
+        ctx.batch_size = batch_size
         
         # Create the operator
         if coord.shape[-1] == 2:
@@ -728,7 +733,8 @@ class SENSE(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Unpack saved tensors
-        coord, im, smaps, batch_size = ctx.saved_tensors
+        coord, im, smaps = ctx.saved_tensors
+        batch_size = ctx.batch_size
 
         # Create the operator
         if coord.shape[-1] == 2:
@@ -742,7 +748,7 @@ class SENSE(torch.autograd.Function):
         # Gradient of image
         grad_input_im = A.adjoint(grad_output)
         
-        return grad_input, grad_input_im, None
+        return grad_input, grad_input_im, None, None
 
 
 class Sense_op3D():
