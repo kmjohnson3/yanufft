@@ -28,9 +28,9 @@ namespace yanufft {
 #define MAX_KERNEL_WIDTH 16
 #endif 
 
-// Helper for chop sign optimization
+// Chop sign (-1)^idx of k-space grid index idx (see apodization_window)
 __device__ __forceinline__ float get_chop_sign(int idx) {
-    return (idx & 1) ? 1.0f : -1.0f;
+    return (idx & 1) ? -1.0f : 1.0f;
 }
 
 // Grid index of tap idx on a grid of size n. The DFT is periodic, so taps past the edge
@@ -584,13 +584,25 @@ at::Tensor nufft_gridding_cuda(
 }
 
 
+// Size of the oversampled grid for an image axis of size n: ceil(oversamp * n), rounded up to
+// an even size as in ops._oversamp_size. The chop only works on an even grid.
+static inline int oversampled_size(int n, double oversamp) {
+    int size = static_cast<int>(std::ceil(n * oversamp));
+    return size + size % 2;
+}
+
 __host__ __device__ __forceinline__ float apodization_window(const int idx, const float width, const float beta, const int i, const int os_i, const bool chop) {
-    // Calculate apodization of kaiser-bessel type
-    float x = (idx - i / 2.0f) / os_i;
+    // Calculate apodization of kaiser-bessel type, centered on pixel i / 2 like the DFT
+    float x = (float)(idx - i / 2) / os_i;
     float apod = sqrtf(beta * beta - (M_PI * width * x) * (M_PI * width * x));
     apod /= sinhf(apod);
 
-    if (chop && (idx % 2 == 0)) {
+    // Chop in place of the fftshifts. On an even grid of size os_i, the centered DFT is
+    // (-1)^c FFT((-1)^m x) (-1)^(os_i / 2), with m the index on the oversampled grid and c the
+    // k-space index. Zero-padding puts pixel idx at m = idx + os_i / 2 - i / 2. The gridding and
+    // interpolation kernels apply (-1)^c, and this applies (-1)^m (-1)^(os_i / 2).
+    const int m = idx + os_i / 2 - i / 2;
+    if (chop && (m + os_i / 2) % 2 == 1) {
         apod *= -1.0f; // Apply chop
     }
 
@@ -674,8 +686,8 @@ void apodize_cuda(torch::Tensor output, double width, double beta, double oversa
             int nx = output.size(2);
 
             // Calculate oversampled dimensions
-            int nx_os = static_cast<int>(ceilf(nx * oversamp)); 
-            int ny_os = static_cast<int>(ceilf(ny * oversamp));
+            int nx_os = oversampled_size(nx, oversamp);
+            int ny_os = oversampled_size(ny, oversamp);
             
             // Define block and grid dimensions
             dim3 threadsPerBlock(16, 16); 
@@ -702,9 +714,9 @@ void apodize_cuda(torch::Tensor output, double width, double beta, double oversa
             int nx = output.size(3);
             
             // Calculate oversampled dimensions
-            int nx_os = static_cast<int>(ceilf(nx * oversamp)); 
-            int ny_os = static_cast<int>(ceilf(ny * oversamp));
-            int nz_os = static_cast<int>(ceilf(nz * oversamp));
+            int nx_os = oversampled_size(nx, oversamp);
+            int ny_os = oversampled_size(ny, oversamp);
+            int nz_os = oversampled_size(nz, oversamp);
             
             // Define block and grid dimensions
             dim3 threadsPerBlock(8, 8, 8); 

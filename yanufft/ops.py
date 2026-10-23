@@ -215,14 +215,15 @@ def _zeropad3(input, target_shape):
     total_pad_y = target_y - in_y
     total_pad_x = target_x - in_x
     
-    # Calculate padding amounts for each side (centering)
-    pad_front = total_pad_z // 2
+    # Calculate padding amounts for each side. The center pixel (in // 2) lands on the center
+    # of the grid (target // 2), which is where the chop expects it.
+    pad_front = target_z // 2 - in_z // 2
     pad_back = total_pad_z - pad_front
 
-    pad_top = total_pad_y // 2
+    pad_top = target_y // 2 - in_y // 2
     pad_bottom = total_pad_y - pad_top
 
-    pad_left = total_pad_x // 2
+    pad_left = target_x // 2 - in_x // 2
     pad_right = total_pad_x - pad_left
 
     # Create the padding tuple in the order F.pad expects
@@ -249,11 +250,12 @@ def _zeropad2(input, target_shape):
     total_pad_y = target_y - in_y
     total_pad_x = target_x - in_x
     
-    # Calculate padding amounts for each side (centering)
-    pad_top = total_pad_y // 2
+    # Calculate padding amounts for each side. The center pixel (in // 2) lands on the center
+    # of the grid (target // 2), which is where the chop expects it.
+    pad_top = target_y // 2 - in_y // 2
     pad_bottom = total_pad_y - pad_top
 
-    pad_left = total_pad_x // 2
+    pad_left = target_x // 2 - in_x // 2
     pad_right = total_pad_x - pad_left
 
     # Create the padding tuple in the order F.pad expects
@@ -321,25 +323,17 @@ def _crop3(input, target_shape):
     if not (target_z <= in_z and target_y <= in_y and target_x <= in_x):
         raise ValueError("Target size must be less than or equal to input size for cropping.")
 
-    # Calculate total padding needed
-    total_pad_z = -target_z + in_z
-    total_pad_y = -target_y + in_y
-    total_pad_x = -target_x + in_x
-    
-    # Calculate padding amounts for each side (centering)
-    pad_front = total_pad_z // 2
-    pad_back = total_pad_z - pad_front
+    # Calculate where the crop starts on each axis. The center of the grid (in // 2) lands on the
+    # center pixel (target // 2), as in _zeropad3.
+    pad_front = in_z // 2 - target_z // 2
+    pad_top = in_y // 2 - target_y // 2
+    pad_left = in_x // 2 - target_x // 2
 
-    pad_top = total_pad_y // 2
-    pad_bottom = total_pad_y - pad_top
-
-    pad_left = total_pad_x // 2
-    pad_right = total_pad_x - pad_left
-
-    # Crop 
-    cropped_tensor = input[...,pad_front:-pad_back, 
-                            pad_top:-pad_bottom, 
-                            pad_left:-pad_right]
+    # Crop
+    cropped_tensor = input[...,
+                           pad_front:pad_front + target_z,
+                           pad_top:pad_top + target_y,
+                           pad_left:pad_left + target_x]
 
     return cropped_tensor
 
@@ -354,21 +348,15 @@ def _crop2(input, target_shape):
     if not ( target_y <= in_y and target_x <= in_x):
         raise ValueError("Target size must be less than or equal to input size for cropping.")
 
-    # Calculate total padding needed
-    total_pad_y = -target_y + in_y
-    total_pad_x = -target_x + in_x
-    
-    # Calculate padding amounts for each side (centering)
-    pad_top = total_pad_y // 2
-    pad_bottom = total_pad_y - pad_top
+    # Calculate where the crop starts on each axis. The center of the grid (in // 2) lands on the
+    # center pixel (target // 2), as in _zeropad2.
+    pad_top = in_y // 2 - target_y // 2
+    pad_left = in_x // 2 - target_x // 2
 
-    pad_left = total_pad_x // 2
-    pad_right = total_pad_x - pad_left
-
-    # Crop 
+    # Crop
     cropped_tensor = input[...,
-                           pad_top:-pad_bottom, 
-                           pad_left:-pad_right]
+                           pad_top:pad_top + target_y,
+                           pad_left:pad_left + target_x]
 
     return cropped_tensor
 
@@ -451,8 +439,8 @@ def _scale_coord(coord, shape, oversamp):
     ndim = coord.shape[-1]
     output = coord.clone()
     for i in range(-ndim, 0):
-        scale = math.ceil(oversamp * shape[i]) / shape[i]
-        shift = math.ceil(oversamp * shape[i]) // 2
+        scale = _oversamp_size(shape[i], oversamp) / shape[i]
+        shift = _oversamp_size(shape[i], oversamp) // 2
         output[..., i] *= scale
         output[..., i] += shift
 
@@ -460,14 +448,23 @@ def _scale_coord(coord, shape, oversamp):
 
 
 def _get_oversamp_shape(shape, ndim, oversamp):
-    return list(shape)[:-ndim] + [math.ceil(oversamp * i) for i in shape[-ndim:]]
+    return list(shape)[:-ndim] + [_oversamp_size(i, oversamp) for i in shape[-ndim:]]
+
+
+def _oversamp_size(n, oversamp):
+    """Size of the oversampled grid for an image axis of size n: ceil(oversamp * n), rounded up to even.
+
+    The chop that replaces the fftshifts only works on an even grid. The compiled apodize uses the same size.
+    """
+    size = math.ceil(oversamp * n)
+    return size + size % 2
 
 def _apodize(input, ndim, oversamp, width, beta, chop=False, scale=1.0):
     
     output = input
     for a in range(-ndim, 0):
         i = output.shape[a]
-        os_i = math.ceil(oversamp * i)
+        os_i = _oversamp_size(i, oversamp)
         idx = torch.arange(i, device=output.device).to(output.dtype)
 
         # Calculate apodization
@@ -478,7 +475,9 @@ def _apodize(input, ndim, oversamp, width, beta, chop=False, scale=1.0):
 
 
         if chop:
-            apod[::2] *= -1
+            # (-1)^m (-1)^(os_i / 2) at grid index m = idx + os_i // 2 - i // 2, as in the compiled apodize
+            m = torch.arange(i, device=output.device) + os_i // 2 - i // 2
+            apod *= 1 - 2 * ((m + os_i // 2) % 2)
 
         # Put scale in the apodization if this first pass
         if a == -ndim: 

@@ -69,6 +69,11 @@ static inline float wrap_coordinate(float k, int n) {
     return wrapped < 0.0f ? wrapped + n : wrapped;
 }
 
+// Chop sign (-1)^idx of k-space grid index idx (see apodization_window_cpu)
+static inline float get_chop_sign(int idx) {
+    return (idx & 1) ? -1.0f : 1.0f;
+}
+
 
 /// Forward NUFFT with Image to K-space operator.
 /// @param input  Image tensor, expected to be a 3D or 4D tensor of complex64 values of shape (Nbatch, Nz, Ny, Nx) or (Nbatch, Ny, Nx).
@@ -158,7 +163,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (ix % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
 
@@ -167,7 +172,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 for( int y = y0, iy = iy0; y <= y1; ++y, iy = next_index(iy, ny) ) {
                     cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
-                        cached_kernel_y[y - y0] *= ((float)(2 * (iy % 2) - 1)); // Apply chop
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy); // Apply chop
                     }
                 }
 
@@ -247,14 +252,14 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 for( int y = y0, iy = iy0; y <= y1; ++y, iy = next_index(iy, ny) ) {
                     cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
-                        cached_kernel_y[y - y0] *= ((float)(2 * (iy % 2) - 1)); // Apply chop
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy); // Apply chop
                     }
                 }
 
                 for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (ix % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
                 
@@ -262,7 +267,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     for(auto z = z0, iz = iz0; z <= z1; ++z, iz = next_index(iz, nz)){
                         float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
                         if( chop ){
-                            wz *= ((float)(2 * (iz % 2) - 1));
+                            wz *= get_chop_sign(iz);
                         }
 
                         for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
@@ -382,14 +387,14 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (ix % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
 
                 for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
                     cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
                     if (chop){
-                        cached_kernel_y[y - y0] *= ((float)(2 * (iy % 2) - 1));
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy);
                     }
                 }
 
@@ -485,21 +490,21 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 for( int y = y0, iy = iy0; y <= y1; ++y, iy = next_index(iy, ny) ) {
                     cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
-                        cached_kernel_y[y - y0] *= ((float)(2 * (iy % 2) - 1)); // Apply chop
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy); // Apply chop
                     }
                 }
 
                 for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (ix % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
 
                 for( int z = z0, iz = iz0; z <= z1; ++z, iz = next_index(iz, nz) ) {
                     cached_kernel_z[z - z0] = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
                     if(chop) {
-                        cached_kernel_z[z - z0] *= ((float)(2 * (iz % 2) - 1)); // Apply chop
+                        cached_kernel_z[z - z0] *= get_chop_sign(iz); // Apply chop
                     }
                 }
 
@@ -548,13 +553,25 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
     return grid;
 }
 
+// Size of the oversampled grid for an image axis of size n: ceil(oversamp * n), rounded up to
+// an even size as in ops._oversamp_size. The chop only works on an even grid.
+static inline int oversampled_size(int n, double oversamp) {
+    int size = static_cast<int>(std::ceil(n * oversamp));
+    return size + size % 2;
+}
+
 float apodization_window_cpu(const int idx, const float width, const float beta, const int i, const int os_i, const bool chop) {
-    // Calculate apodization of kaiser-bessel type
-    float x = (idx - i / 2.0f) / os_i;
+    // Calculate apodization of kaiser-bessel type, centered on pixel i / 2 like the DFT
+    float x = (float)(idx - i / 2) / os_i;
     float apod = sqrtf(beta * beta - (M_PI * width * x) * (M_PI * width * x));
     apod /= sinhf(apod);
 
-    if (chop && (idx % 2 == 0)) {
+    // Chop in place of the fftshifts. On an even grid of size os_i, the centered DFT is
+    // (-1)^c FFT((-1)^m x) (-1)^(os_i / 2), with m the index on the oversampled grid and c the
+    // k-space index. Zero-padding puts pixel idx at m = idx + os_i / 2 - i / 2. The gridding and
+    // interpolation kernels apply (-1)^c, and this applies (-1)^m (-1)^(os_i / 2).
+    const int m = idx + os_i / 2 - i / 2;
+    if (chop && (m + os_i / 2) % 2 == 1) {
         apod *= -1.0f; // Apply chop
     }
     return apod;
@@ -580,8 +597,8 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
             int ny = output.size(1);
             int nx = output.size(2);
 
-            int nx_os = static_cast<int>(ceilf(nx * oversamp));
-            int ny_os = static_cast<int>(ceilf(ny * oversamp));
+            int nx_os = oversampled_size(nx, oversamp);
+            int ny_os = oversampled_size(ny, oversamp);
 
             // Precompute the apodization factors for each dimension and apply them to the grid
             at::TensorOptions options = torch::TensorOptions().dtype(torch::kFloat32);
@@ -618,9 +635,9 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
             int ny = output.size(2);
             int nx = output.size(3);
 
-            int nx_os = static_cast<int>(ceilf(nx * oversamp));
-            int ny_os = static_cast<int>(ceilf(ny * oversamp));
-            int nz_os = static_cast<int>(ceilf(nz * oversamp));
+            int nx_os = oversampled_size(nx, oversamp);
+            int ny_os = oversampled_size(ny, oversamp);
+            int nz_os = oversampled_size(nz, oversamp);
             
             auto options = torch::TensorOptions().dtype(torch::kFloat32);
             
