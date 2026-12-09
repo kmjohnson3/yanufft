@@ -1,1 +1,1 @@
-pip install --no-build-isolation -e .
+pip install -e .

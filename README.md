@@ -16,9 +16,24 @@ There are some great NUFFT packages for MRI image reconstruction, namely:
 While these are great and often useful packages, they make some tradeoff for performance (especially on CPU) and/or require complex libraries (e.g. cupy). The goals of `yanufft` were to:
 
 1. Full support and integration into `PyTorch` including `torch.autograd` for auto differentiating through neural networks. Including the coordinates!  
-1. Allow high performance on GPU and CPU. This is achieved using OpenMP accelerated C++ code and directly written Cuda kernels for gridding/interpolation options. This does mean the kernels need to be compiled during install.
+1. Allow high performance on GPU and CPU. This is achieved using OpenMP accelerated C++ code and directly written Cuda kernels for gridding/interpolation options. The kernels are compiled at runtime (see Installation).
 1. Minimize memory usage for large 3D problems.
 1. Support sensitivity maps for SENSE operators.  
+
+## Installation
+
+```bash
+pip install -e .
+```
+
+Installation is pure Python. The C++/CUDA kernels are compiled the first time `yanufft` is imported, using `torch.utils.cpp_extension.load`, and cached under `~/.cache/torch_extensions`. Later imports reuse the cached build, and editing a source file triggers a rebuild. You need a host C++ compiler with OpenMP and `ninja`. For GPU support you also need `nvcc` (`CUDA_HOME`).
+
+Environment variables:
+
+* `USE_CUDA=0`: build the CPU-only library
+* `DEBUG=1`: build with `-O0 -g`
+* `YANUFFT_VERBOSE=1`: show compiler output
+* `YANUFFT_BUILD_DIR` (or `TORCH_EXTENSIONS_DIR`): where build artifacts go
 
 ## Usage
 
