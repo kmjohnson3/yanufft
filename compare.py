@@ -140,5 +140,13 @@ if __name__ == "__main__":
                 plt.imshow(np.abs(im_yanufft)/np.abs(im_sigpy), cmap='gray')
                 plt.title('Ratio')
                 plt.clim(0, 2)  # Set color limits for better visualization
+                plt.suptitle(f'{ndim}D {device}')
 
-                plt.show()  
+                # Non-blocking so the comparison keeps running
+                plt.show(block=False)
+                plt.pause(0.1)  
+
+    # Keep all figures open at the end (no-op on non-interactive backends)
+    import matplotlib.pyplot as plt
+    if plt.get_fignums():
+        plt.show()
