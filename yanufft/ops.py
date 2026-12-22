@@ -660,7 +660,9 @@ class SENSEadjoint(torch.autograd.Function):
         ncoils = smaps.shape[0]
         batch_size = batch_size if batch_size is not None else ncoils
 
-        ctx.save_for_backward(coord, y, smaps, batch_size)
+        # batch_size is an int, which save_for_backward does not take
+        ctx.save_for_backward(coord, y, smaps)
+        ctx.batch_size = batch_size
         
         # NUFFT Operators
         if coord.shape[-1] == 2:
@@ -678,7 +680,8 @@ class SENSEadjoint(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Get saved tensors
-        coord, y, smaps, batch_size = ctx.saved_tensors
+        coord, y, smaps = ctx.saved_tensors
+        batch_size = ctx.batch_size
 
         # NUFFT Operators
         if coord.shape[-1] == 2:
@@ -692,7 +695,7 @@ class SENSEadjoint(torch.autograd.Function):
         # Gradient of k-space
         grad_input_y = A.forward(grad_output)
         
-        return grad_input, grad_input_y, None
+        return grad_input, grad_input_y, None, None
 
 
 class SENSE(torch.autograd.Function):
@@ -709,7 +712,9 @@ class SENSE(torch.autograd.Function):
         ncoils = smaps.shape[0]
         batch_size = batch_size if batch_size is not None else ncoils
 
-        ctx.save_for_backward(coord, im, smaps, batch_size)
+        # batch_size is an int, which save_for_backward does not take
+        ctx.save_for_backward(coord, im, smaps)
+        ctx.batch_size = batch_size
         
         # Create the operator
         if coord.shape[-1] == 2:
@@ -728,7 +733,8 @@ class SENSE(torch.autograd.Function):
         #print(f'grad_output shape {grad_output.shape}')
         
         # Unpack saved tensors
-        coord, im, smaps, batch_size = ctx.saved_tensors
+        coord, im, smaps = ctx.saved_tensors
+        batch_size = ctx.batch_size
 
         # Create the operator
         if coord.shape[-1] == 2:
@@ -742,7 +748,7 @@ class SENSE(torch.autograd.Function):
         # Gradient of image
         grad_input_im = A.adjoint(grad_output)
         
-        return grad_input, grad_input_im, None
+        return grad_input, grad_input_im, None, None
 
 
 class Sense_op3D():
@@ -765,11 +771,12 @@ class Sense_op3D():
 
         # Get grid array coordinates if coord requires gradient
         if coord.requires_grad:
-            # Coordinates
-            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=smaps.device) - self.nx / 2.
-            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=smaps.device) - self.ny / 2.
-            self.xz = torch.arange(self.nz, dtype=self.torch_dtype, device=smaps.device) - self.nz / 2.
-            self.XX, self.XY, self.XZ = torch.meshgrid(self.xx, self.xy, self.xz, indexing='ij')
+            # Pixel positions r = index - n // 2, as in the DFT. Each grid has the image's shape
+            # (nz, ny, nx) and varies along its own axis.
+            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=smaps.device) - self.nx // 2
+            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=smaps.device) - self.ny // 2
+            self.xz = torch.arange(self.nz, dtype=self.torch_dtype, device=smaps.device) - self.nz // 2
+            self.XZ, self.XY, self.XX = torch.meshgrid(self.xz, self.xy, self.xx, indexing='ij')
 
     def forward(self, im: Tensor) -> Tensor:
         
@@ -825,12 +832,14 @@ class Sense_op3D():
 
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method.
             # The results are the same.
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             xrd = self.forward(vec_fx)
-            grad[:, 0] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 2] = (2 * math.pi / self.nx) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
             xrd = self.forward(vec_fy)
-            grad[:, 1] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.ny) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
             xrd = self.forward(vec_fz)
-            grad[:, 2] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.nz) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
 
         return grad
 
@@ -843,17 +852,19 @@ class Sense_op3D():
             grad = torch.zeros(self.coord.shape, dtype=self.torch_dtype, device=y.device)
             
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             vecx_grad_output = torch.mul(self.XX, g)
             tmp = self.forward(vecx_grad_output)
-            grad[:, 0] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 2] = (2 * math.pi / self.nx) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
             
             vecy_grad_output = torch.mul(self.XY, g)
             tmp = self.forward(vecy_grad_output)
-            grad[:, 1] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.ny) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
 
             vecz_grad_output = torch.mul(self.XZ, g)
             tmp = self.forward(vecz_grad_output)
-            grad[:, 2] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.nz) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
 
         return grad
 
@@ -878,12 +889,11 @@ class Sense_op2D():
 
         # Get grid array coordinates if coord requires gradient
         if coord.requires_grad:
-            # Coordinates
-            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=smaps.device) - self.nx / 2.
-            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=smaps.device) - self.ny / 2.
-            XX_tmp, XY_tmp = torch.meshgrid(self.xx, self.xy, indexing='ij')
-            self.XX = XX_tmp.T
-            self.XY = XY_tmp.T
+            # Pixel positions r = index - n // 2, as in the DFT. Each grid has the image's shape
+            # (ny, nx) and varies along its own axis.
+            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=smaps.device) - self.nx // 2
+            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=smaps.device) - self.ny // 2
+            self.XY, self.XX = torch.meshgrid(self.xy, self.xx, indexing='ij')
 
     def forward(self, im: Tensor) -> Tensor:
         
@@ -938,10 +948,12 @@ class Sense_op2D():
 
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method.
             # The results are the same.
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             xrd = self.forward(vec_fx)
-            grad[:, 0] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.nx) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
             xrd = self.forward(vec_fy)
-            grad[:, 1] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.ny) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
 
         return grad
 
@@ -954,13 +966,15 @@ class Sense_op2D():
             grad = torch.zeros(self.coord.shape, dtype=self.torch_dtype, device=y.device)
             
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             vecx_grad_output = torch.mul(self.XX, g)
             tmp = self.forward(vecx_grad_output)
-            grad[:, 0] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.nx) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
             
             vecy_grad_output = torch.mul(self.XY, g)
             tmp = self.forward(vecy_grad_output)
-            grad[:, 1] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.ny) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
 
         return grad
 
@@ -987,10 +1001,11 @@ class Nufft_op3D():
 
         # Get grid array coordinates if coord requires gradient
         if coord.requires_grad:
-            # Coordinates
-            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=coord.device) - self.nx / 2.
-            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=coord.device) - self.ny / 2.
-            self.xz = torch.arange(self.nz, dtype=self.torch_dtype, device=coord.device) - self.nz / 2.
+            # Pixel positions r = index - n // 2, as in the DFT. Here nx is the size of image axis 0
+            # and nz of axis 2, so XX, XY and XZ vary along axes 0, 1 and 2.
+            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=coord.device) - self.nx // 2
+            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=coord.device) - self.ny // 2
+            self.xz = torch.arange(self.nz, dtype=self.torch_dtype, device=coord.device) - self.nz // 2
             self.XX, self.XY, self.XZ = torch.meshgrid(self.xx, self.xy, self.xz, indexing='ij')
 
     def forward(self, im: Tensor) -> Tensor:
@@ -1029,12 +1044,14 @@ class Nufft_op3D():
 
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method.
             # The results are the same.
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             xrd = self.forward(vec_fx)
-            grad[:, 0] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.nx) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
             xrd = self.forward(vec_fy)
-            grad[:, 1] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.ny) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
             xrd = self.forward(vec_fz)
-            grad[:, 2] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 2] = (2 * math.pi / self.nz) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
 
         return grad
 
@@ -1047,17 +1064,19 @@ class Nufft_op3D():
             grad = torch.zeros(self.coord.shape, dtype=self.torch_dtype, device=y.device)
             
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             vecx_grad_output = torch.mul(self.XX, g)
             tmp = self.forward(vecx_grad_output)
-            grad[:, 0] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.nx) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
             
             vecy_grad_output = torch.mul(self.XY, g)
             tmp = self.forward(vecy_grad_output)
-            grad[:, 1] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.ny) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
 
             vecz_grad_output = torch.mul(self.XZ, g)
             tmp = self.forward(vecz_grad_output)
-            grad[:, 2] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 2] = (2 * math.pi / self.nz) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
 
         return grad
 
@@ -1082,10 +1101,11 @@ class Nufft_op2D():
 
         # Get grid array coordinates if coord requires gradient
         if coord.requires_grad:
-            # Coordinates
-            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=coord.device) - self.nx / 2.
-            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=coord.device) - self.ny / 2.
-            self.XX, self.XY= torch.meshgrid(self.xx, self.xy, indexing='ij')
+            # Pixel positions r = index - n // 2, as in the DFT. Each grid has the image's shape
+            # (ny, nx) and varies along its own axis.
+            self.xx = torch.arange(self.nx, dtype=self.torch_dtype, device=coord.device) - self.nx // 2
+            self.xy = torch.arange(self.ny, dtype=self.torch_dtype, device=coord.device) - self.ny // 2
+            self.XY, self.XX = torch.meshgrid(self.xy, self.xx, indexing='ij')
 
     def forward(self, im: Tensor) -> Tensor:
         
@@ -1122,10 +1142,12 @@ class Nufft_op2D():
 
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method.
             # The results are the same.
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             xrd = self.forward(vec_fx)
-            grad[:, 0] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.nx) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
             xrd = self.forward(vec_fy)
-            grad[:, 1] = ((torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.ny) * (torch.conj(xrd.mul_(0 - 1j)).mul_(g)).real.sum(axis=0)
 
         return grad
 
@@ -1138,13 +1160,15 @@ class Nufft_op2D():
             grad = torch.zeros(self.coord.shape, dtype=self.torch_dtype, device=y.device)
             
             # CT 03/2023 implementation of Guanhua's paper. See original nufftbindings for Alban's method
+            # d/dk_d exp(-2 pi i k_d r_d / n_d) = (-2 pi i r_d / n_d) exp(...), so column d gets 2 pi / n_d.
+            # g already is dL/dRe(y) + i dL/dIm(y), so there is no extra factor of 2.
             vecx_grad_output = torch.mul(self.XX, g)
             tmp = self.forward(vecx_grad_output)
-            grad[:, 0] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 1] = (2 * math.pi / self.nx) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
             
             vecy_grad_output = torch.mul(self.XY, g)
             tmp = self.forward(vecy_grad_output)
-            grad[:, 1] = ((tmp.mul_(torch.conj(y) * (0 - 1j))).real * 2).sum(axis=0)
+            grad[:, 0] = (2 * math.pi / self.ny) * (tmp.mul_(torch.conj(y) * (0 - 1j))).real.sum(axis=0)
 
         return grad
 
