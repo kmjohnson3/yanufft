@@ -50,6 +50,30 @@ namespace yanufft {
     }
 }
 
+// Grid index of tap idx on a grid of size n. The DFT is periodic, so taps past the edge
+// of the oversampled grid wrap around to the other side.
+static inline int wrap_index(int idx, int n) {
+    int wrapped = idx % n;
+    return wrapped < 0 ? wrapped + n : wrapped;
+}
+
+// The grid index after idx, wrapping around at the end of the grid
+static inline int next_index(int idx, int n) {
+    return idx + 1 == n ? 0 : idx + 1;
+}
+
+// Coordinate k moved into [0, n] by whole periods, so that the tap indices of any finite
+// coordinate fit in an int. std::fmod is exact, so the kernel weights do not change.
+static inline float wrap_coordinate(float k, int n) {
+    float wrapped = std::fmod(k, (float)n);
+    return wrapped < 0.0f ? wrapped + n : wrapped;
+}
+
+// Chop sign (-1)^idx of k-space grid index idx (see apodization_window_cpu)
+static inline float get_chop_sign(int idx) {
+    return (idx & 1) ? -1.0f : 1.0f;
+}
+
 
 /// Forward NUFFT with Image to K-space operator.
 /// @param input  Image tensor, expected to be a 3D or 4D tensor of complex64 values of shape (Nbatch, Nz, Ny, Nx) or (Nbatch, Ny, Nx).
@@ -114,6 +138,13 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 // Grab coordinate for that point
                 auto ky = coordsA[idx][0];
                 auto kx = coordsA[idx][1];
+
+                // A point with a non-finite coordinate has no place on the grid
+                if( !std::isfinite(kx) || !std::isfinite(ky) ){
+                    continue;
+                }
+                kx = wrap_coordinate(kx, nx);
+                ky = wrap_coordinate(ky, ny);
                 
                 // Start point
                 auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
@@ -123,37 +154,36 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 auto x1 = static_cast<int>(std::floor(kx + half_width_x));
                 auto y1 = static_cast<int>(std::floor(ky + half_width_y));
                 
-                // Skip any point not fully in the grid domain
-                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) ){
-                    continue;
-                }
+                // Grid index of the first tap on each axis. Taps past the edge of the grid wrap around.
+                const int ix0 = wrap_index(x0, nx);
+                const int iy0 = wrap_index(y0, ny);
 
                 // Cache the kernel for x since it is reused across the y loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
-                for( int x = x0; x <= x1; ++x ) {
+                for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
 
                 // Cache the kernel for y since it is reused across the x loop
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
-                for( int y = y0; y <= y1; ++y ) {
+                for( int y = y0, iy = iy0; y <= y1; ++y, iy = next_index(iy, ny) ) {
                     cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
-                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy); // Apply chop
                     }
                 }
 
                 for(auto b = 0; b < Nbatch; ++b){
-                    for(auto y = y0; y<= y1; ++y){
+                    for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
                         float wy = cached_kernel_y[y - y0]; // Reuse cached kernel value for y
 
-                        for(auto x = x0; x<= x1; ++x){
+                        for(auto x = x0, ix = ix0; x<= x1; ++x, ix = next_index(ix, nx)){
                             float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                            
-                            kdataA[b][idx] += w * inputA[b][y][x];
+                            kdataA[b][idx] += w * inputA[b][iy][ix];
                         }
                         
                     } // x-kernel
@@ -192,6 +222,14 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 auto kz = coordsA[idx][0];
                 auto ky = coordsA[idx][1];
                 auto kx = coordsA[idx][2];
+
+                // A point with a non-finite coordinate has no place on the grid
+                if( !std::isfinite(kx) || !std::isfinite(ky) || !std::isfinite(kz) ){
+                    continue;
+                }
+                kx = wrap_coordinate(kx, nx);
+                ky = wrap_coordinate(ky, ny);
+                kz = wrap_coordinate(kz, nz);
                 
                 // Start point
                 auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
@@ -203,42 +241,42 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                 auto y1 = static_cast<int>(std::floor(ky + half_width_y));
                 auto z1 = static_cast<int>(std::floor(kz + half_width_z));
                 
-                // Skip any point not fully in the grid domain
-                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
-                    continue;
-                }
+                // Grid index of the first tap on each axis. Taps past the edge of the grid wrap around.
+                const int ix0 = wrap_index(x0, nx);
+                const int iy0 = wrap_index(y0, ny);
+                const int iz0 = wrap_index(z0, nz);
 
                 // cache the kernels for x and y since they are reused across the z loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
-                for( int y = y0; y <= y1; ++y ) {
+                for( int y = y0, iy = iy0; y <= y1; ++y, iy = next_index(iy, ny) ) {
                     cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
-                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy); // Apply chop
                     }
                 }
 
-                for( int x = x0; x <= x1; ++x ) {
+                for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
                 
                 for(auto b = 0; b < Nbatch; ++b){
-                    for(auto z = z0; z <= z1; ++z){
+                    for(auto z = z0, iz = iz0; z <= z1; ++z, iz = next_index(iz, nz)){
                         float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
                         if( chop ){
-                            wz *= ((float)(2 * (z % 2) - 1));
+                            wz *= get_chop_sign(iz);
                         }
 
-                        for(auto y = y0; y<= y1; ++y){
+                        for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
                             float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
 
-                            for(auto x = x0; x<= x1; ++x){
+                            for(auto x = x0, ix = ix0; x<= x1; ++x, ix = next_index(ix, nx)){
                                 float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                                                                 
-                                kdataA[b][idx] += w * inputA[b][z][y][x];
+                                kdataA[b][idx] += w * inputA[b][iz][iy][ix];
                             }
                             
                         } // x-kernel
@@ -322,6 +360,13 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 // Grab coordinate for that point
                 auto ky = coordsA[idx][0];
                 auto kx = coordsA[idx][1];
+
+                // A point with a non-finite coordinate has no place on the grid
+                if( !std::isfinite(kx) || !std::isfinite(ky) ){
+                    continue;
+                }
+                kx = wrap_coordinate(kx, nx);
+                ky = wrap_coordinate(ky, ny);
                 
                 // Start point
                 auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
@@ -331,34 +376,33 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 auto x1 = static_cast<int>(std::floor(kx + half_width_x));
                 auto y1 = static_cast<int>(std::floor(ky + half_width_y));
                 
-                // Skip any point not fully in the grid domain
-                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) ){
-                    continue;
-                }
+                // Grid index of the first tap on each axis. Taps past the edge of the grid wrap around.
+                const int ix0 = wrap_index(x0, nx);
+                const int iy0 = wrap_index(y0, ny);
 
                 // Cache the kernel for x since it is reused across the y loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
 
-                for( int x = x0; x <= x1; ++x ) {
+                for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
 
-                for(auto y = y0; y<= y1; ++y){
+                for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
                     cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
                     if (chop){
-                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1));
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy);
                     }
                 }
 
                 for(auto b = 0; b < Nbatch; ++b){
-                    for(auto y = y0; y<= y1; ++y){
+                    for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
                         float wy = cached_kernel_y[y - y0];
 
-                        for(auto x = x0; x<= x1; ++x){
+                        for(auto x = x0, ix = ix0; x<= x1; ++x, ix = next_index(ix, nx)){
                             float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                        
                             // Grab weighted data point
@@ -367,8 +411,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                             float imag_weighted_value = weighted_value.imag();
                             
                             // Grab pointers to grid location
-                            float *R = reinterpret_cast<float *>(&gridA[b][y][x].real_);
-                            float *I = reinterpret_cast<float *>(&gridA[b][y][x].imag_);
+                            float *R = reinterpret_cast<float *>(&gridA[b][iy][ix].real_);
+                            float *I = reinterpret_cast<float *>(&gridA[b][iy][ix].imag_);
                             
                             // Atomic adds to prevent race conditions
                             #pragma omp atomic
@@ -415,6 +459,14 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 auto kz = coordsA[idx][0];
                 auto ky = coordsA[idx][1];
                 auto kx = coordsA[idx][2];
+
+                // A point with a non-finite coordinate has no place on the grid
+                if( !std::isfinite(kx) || !std::isfinite(ky) || !std::isfinite(kz) ){
+                    continue;
+                }
+                kx = wrap_coordinate(kx, nx);
+                ky = wrap_coordinate(ky, ny);
+                kz = wrap_coordinate(kz, nz);
                 
                 // Start point
                 auto x0 = static_cast<int>(std::ceil(kx - half_width_x));
@@ -426,45 +478,45 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 auto y1 = static_cast<int>(std::floor(ky + half_width_y));
                 auto z1 = static_cast<int>(std::floor(kz + half_width_z));
                 
-                // Skip any point not fully in the grid domain
-                if( (x0 < 0) || (x1 >= nx) || (y0 < 0) || (y1 >= ny) || (z0 < 0) || (z1 >= nz)){
-                    continue;
-                }
-                
+                // Grid index of the first tap on each axis. Taps past the edge of the grid wrap around.
+                const int ix0 = wrap_index(x0, nx);
+                const int iy0 = wrap_index(y0, ny);
+                const int iz0 = wrap_index(z0, nz);
+
                 // cache the kernels for x and y since they are reused across the z loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_z[MAX_KERNEL_WIDTH+1];  
-                for( int y = y0; y <= y1; ++y ) {
+                for( int y = y0, iy = iy0; y <= y1; ++y, iy = next_index(iy, ny) ) {
                     cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
-                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
+                        cached_kernel_y[y - y0] *= get_chop_sign(iy); // Apply chop
                     }
                 }
 
-                for( int x = x0; x <= x1; ++x ) {
+                for( int x = x0, ix = ix0; x <= x1; ++x, ix = next_index(ix, nx) ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
-                        cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
+                        cached_kernel_x[x - x0] *= get_chop_sign(ix); // Apply chop
                     }
                 }
 
-                for( int z = z0; z <= z1; ++z ) {
+                for( int z = z0, iz = iz0; z <= z1; ++z, iz = next_index(iz, nz) ) {
                     cached_kernel_z[z - z0] = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
                     if(chop) {
-                        cached_kernel_z[z - z0] *= ((float)(2 * (z % 2) - 1)); // Apply chop
+                        cached_kernel_z[z - z0] *= get_chop_sign(iz); // Apply chop
                     }
                 }
 
                 for(auto b = 0; b < Nbatch; ++b){
 
-                    for(auto z = z0; z <= z1; ++z){
+                    for(auto z = z0, iz = iz0; z <= z1; ++z, iz = next_index(iz, nz)){
                         float wz = cached_kernel_z[z - z0]; // Reuse cached kernel value for z
 
-                        for(auto y = y0; y<= y1; ++y){
+                        for(auto y = y0, iy = iy0; y<= y1; ++y, iy = next_index(iy, ny)){
                             float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y 
 
-                            for(auto x = x0; x<= x1; ++x){
+                            for(auto x = x0, ix = ix0; x<= x1; ++x, ix = next_index(ix, nx)){
                                 float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                             
                                 // Grab weighted data point
@@ -473,8 +525,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                                 float imag_weighted_value = weighted_value.imag();
 
                                 // Grab pointers to grid location
-                                float *R = reinterpret_cast<float *>(&gridA[b][z][y][x].real_);
-                                float *I = reinterpret_cast<float *>(&gridA[b][z][y][x].imag_);
+                                float *R = reinterpret_cast<float *>(&gridA[b][iz][iy][ix].real_);
+                                float *I = reinterpret_cast<float *>(&gridA[b][iz][iy][ix].imag_);
                                 
                                 // Atomic adds to prevent race conditions
                                 #pragma omp atomic
@@ -501,13 +553,25 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
     return grid;
 }
 
+// Size of the oversampled grid for an image axis of size n: ceil(oversamp * n), rounded up to
+// an even size as in ops._oversamp_size. The chop only works on an even grid.
+static inline int oversampled_size(int n, double oversamp) {
+    int size = static_cast<int>(std::ceil(n * oversamp));
+    return size + size % 2;
+}
+
 float apodization_window_cpu(const int idx, const float width, const float beta, const int i, const int os_i, const bool chop) {
-    // Calculate apodization of kaiser-bessel type
-    float x = (idx - i / 2.0f) / os_i;
+    // Calculate apodization of kaiser-bessel type, centered on pixel i / 2 like the DFT
+    float x = (float)(idx - i / 2) / os_i;
     float apod = sqrtf(beta * beta - (M_PI * width * x) * (M_PI * width * x));
     apod /= sinhf(apod);
 
-    if (chop && (idx % 2 == 0)) {
+    // Chop in place of the fftshifts. On an even grid of size os_i, the centered DFT is
+    // (-1)^c FFT((-1)^m x) (-1)^(os_i / 2), with m the index on the oversampled grid and c the
+    // k-space index. Zero-padding puts pixel idx at m = idx + os_i / 2 - i / 2. The gridding and
+    // interpolation kernels apply (-1)^c, and this applies (-1)^m (-1)^(os_i / 2).
+    const int m = idx + os_i / 2 - i / 2;
+    if (chop && (m + os_i / 2) % 2 == 1) {
         apod *= -1.0f; // Apply chop
     }
     return apod;
@@ -533,8 +597,8 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
             int ny = output.size(1);
             int nx = output.size(2);
 
-            int nx_os = static_cast<int>(ceilf(nx * oversamp));
-            int ny_os = static_cast<int>(ceilf(ny * oversamp));
+            int nx_os = oversampled_size(nx, oversamp);
+            int ny_os = oversampled_size(ny, oversamp);
 
             // Precompute the apodization factors for each dimension and apply them to the grid
             at::TensorOptions options = torch::TensorOptions().dtype(torch::kFloat32);
@@ -571,9 +635,9 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
             int ny = output.size(2);
             int nx = output.size(3);
 
-            int nx_os = static_cast<int>(ceilf(nx * oversamp));
-            int ny_os = static_cast<int>(ceilf(ny * oversamp));
-            int nz_os = static_cast<int>(ceilf(nz * oversamp));
+            int nx_os = oversampled_size(nx, oversamp);
+            int ny_os = oversampled_size(ny, oversamp);
+            int nz_os = oversampled_size(nz, oversamp);
             
             auto options = torch::TensorOptions().dtype(torch::kFloat32);
             
