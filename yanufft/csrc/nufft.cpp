@@ -1,4 +1,3 @@
-#include <Python.h>
 #include <ATen/Operators.h>
 #include <ATen/ATen.h>
 #include <torch/all.h>
@@ -10,25 +9,6 @@
 #ifndef MAX_KERNEL_WIDTH
 #define MAX_KERNEL_WIDTH 16
 #endif 
-
-extern "C" {
-  /* Creates a dummy empty _C module that can be imported from Python.
-     The import from Python will load the .so consisting of this file
-     in this extension, so that the TORCH_LIBRARY static initializers
-     below are run. */
-  PyObject* PyInit__C(void)
-  {
-      static struct PyModuleDef module_def = {
-          PyModuleDef_HEAD_INIT,
-          "_C",   /* name of module */
-          NULL,   /* module documentation, may be NULL */
-          -1,     /* size of per-interpreter state of the module,
-                     or -1 if the module keeps state in global variables. */
-          NULL,   /* methods */
-      };
-      return PyModule_Create(&module_def);
-  }
-}
 
 namespace yanufft {
 
@@ -72,13 +52,13 @@ namespace yanufft {
 
 
 /// Forward NUFFT with Image to K-space operator.
-/// @param input  Image tensor, expected to be a 2D or 3D tensor of complex64 values (e.g., [H, W] or [D, H, W]).
+/// @param input  Image tensor, expected to be a 3D or 4D tensor of complex64 values of shape (Nbatch, Nz, Ny, Nx) or (Nbatch, Ny, Nx).
 /// @param coord  Coordinate tensor, expected to be a 2D tensor of float32 values of size (N, 3) or (N, 2).
 /// @param width  Width of the kernel in each dimension.
 /// @param beta   Beta parameter for the kernel, used to control the shape of the kernel
 /// @param chop   If true, the kernel is chopped to perform fft shift
 ///
-/// @return kdata Tensor of size (N,) and type complex64 
+/// @return kdata Tensor of size (Nbatch,N) and type complex64 
 ///
 at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width, double beta, bool chop) {
     
@@ -88,7 +68,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
     // Check input
     TORCH_CHECK(input.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(input.dtype() == torch::kComplexFloat, "Only complex float32 tensors supported");
-    TORCH_CHECK(input.dim() == 3 || input.dim() == 2, "Expected 2D or 3D tensor");
+    TORCH_CHECK(input.dim() == 4 || input.dim() == 3, "Expected 3D or 4D tensor");
 
     // Check coordinates
     TORCH_CHECK(coords.device().is_cpu(), "Only CPU tensors supported");
@@ -102,17 +82,17 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
     // Number of points and dimensions
     auto Npts = coords.size(0);
     auto Ndim = coords.size(1);
+    auto Nbatch = input.size(0);
 
     // Allocate grid to contain the gridded data
     at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
-    at::Tensor kdata = torch::zeros( {Npts}, options);
-    auto kdataA = kdata.accessor<c10::complex<float>, 1>();
-
+    at::Tensor kdata = torch::zeros( {input.size(0), Npts}, options);
+    auto kdataA = kdata.accessor<c10::complex<float>, 2>();
 
     switch(Ndim){
         case(2):{
             // Grab access to the data for each tensor
-            auto inputA = input.accessor<c10::complex<float>, 2>();
+            auto inputA = input.accessor<c10::complex<float>, 3>();
 
             // Set kernel parameters
             float half_width_x = width / 2.0;
@@ -121,8 +101,8 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
             float param_y = beta;
             
             // Grab image size for bounds checking
-            auto ny = input.size(0);
-            auto nx = input.size(1);
+            auto ny = input.size(1);
+            auto nx = input.size(2);
 
             // Integrate the kernel to normalize it
             float kernel_norm = 1.0 / (4.0 * half_width_x * half_width_y );
@@ -157,15 +137,24 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                     }
                 }
 
-                for(auto y = y0; y<= y1; ++y){
-                    float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
-                    if( chop ){
-                        wy *= ((float)(2 * (y % 2) - 1));
+                // Cache the kernel for y since it is reused across the x loop
+                float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+                for( int y = y0; y <= y1; ++y ) {
+                    cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
+                    if(chop) {
+                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1)); // Apply chop
                     }
+                }
 
-                    for(auto x = x0; x<= x1; ++x){
-                        float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                        kdataA[idx] += w * inputA[y][x];
+                for(auto b = 0; b < Nbatch; ++b){
+                    for(auto y = y0; y<= y1; ++y){
+                        float wy = cached_kernel_y[y - y0]; // Reuse cached kernel value for y
+
+                        for(auto x = x0; x<= x1; ++x){
+                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                           
+                            kdataA[b][idx] += w * inputA[b][y][x];
+                        }
                         
                     } // x-kernel
                 } // y-kernel
@@ -177,7 +166,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
 
         case(3):{
             // Grab access to the data for each tensor
-            auto inputA = input.accessor<c10::complex<float>, 3>();
+            auto inputA = input.accessor<c10::complex<float>, 4>();
 
             // Set kernel parameters
             float half_width_x = width / 2.0;
@@ -188,9 +177,9 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
             float param_z = beta;
             
             // Grab image size for bounds checking
-            auto nz = input.size(0);
-            auto ny = input.size(1);
-            auto nx = input.size(2);
+            auto nz = input.size(1);
+            auto ny = input.size(2);
+            auto nx = input.size(3);
 
             // Integrate the kernel to normalize it
             float kernel_norm = 1.0 / (8.0 * half_width_x * half_width_y * half_width_z);
@@ -235,19 +224,22 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
                         cached_kernel_x[x - x0] *= ((float)(2 * (x % 2) - 1)); // Apply chop
                     }
                 }
+                
+                for(auto b = 0; b < Nbatch; ++b){
+                    for(auto z = z0; z <= z1; ++z){
+                        float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
+                        if( chop ){
+                            wz *= ((float)(2 * (z % 2) - 1));
+                        }
 
-                for(auto z = z0; z <= z1; ++z){
-                    float wz = kernel_norm * kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
-                    if( chop ){
-                        wz *= ((float)(2 * (z % 2) - 1));
-                    }
+                        for(auto y = y0; y<= y1; ++y){
+                            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
 
-                    for(auto y = y0; y<= y1; ++y){
-                        float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y
-
-                        for(auto x = x0; x<= x1; ++x){
-                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                            kdataA[idx] += w * inputA[z][y][x];
+                            for(auto x = x0; x<= x1; ++x){
+                                float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                                                                
+                                kdataA[b][idx] += w * inputA[b][z][y][x];
+                            }
                             
                         } // x-kernel
                     } // y-kernel
@@ -265,7 +257,7 @@ at::Tensor nufft_interpolation(at::Tensor input, at::Tensor coords, double width
 
 /// Adjoint NUFFT with K-space to image domain operator.
 ///
-/// @param kdata  Tensor of size (N,) and type complex64 
+/// @param kdata  Tensor of size (Nbatch, N) and type complex64 
 /// @param coord  Coordinate tensor, expected to be a 2D tensor of float32 values of size (N, 3).
 /// @param N      Tensor of size (3,) and type int describing the size of the grid
 /// @param width  Width of the kernel in each dimension.
@@ -282,7 +274,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
     // Check input
     TORCH_CHECK(kdata.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(kdata.dtype() == torch::kComplexFloat, "Only complex float64 tensors supported");
-    TORCH_CHECK(kdata.dim() == 1, "Expected 1D tensor for kdata");
+    TORCH_CHECK(kdata.dim() == 2, "Expected 2D tensor for kdata (Nbatch, N)");
 
     // Check coordinates
     TORCH_CHECK(coords.device().is_cpu(), "Only CPU tensors supported");
@@ -294,13 +286,14 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
     TORCH_CHECK(N.device().is_cpu(), "Only CPU tensors supported");
     TORCH_CHECK(N.dim() == 1, "Expected 1D tensor for image size");
 
-    // Grab access to the data for each tensoe
-    auto kdataA = kdata.accessor<c10::complex<float>, 1>();
+    // Grab access to the data for each tensor
+    auto kdataA = kdata.accessor<c10::complex<float>, 2>();
     auto coordsA = coords.accessor<float, 2>();
 
     // Number of points and dimensions
     auto Npts = coords.size(0);
     auto Ndim = coords.size(1);
+    auto Nbatch = kdata.size(0);
 
     switch(Ndim){
         case(2):{
@@ -311,8 +304,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
             
             // Allocate grid to contain the gridded data
             at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
-            at::Tensor grid = torch::zeros( {ny, nx}, options);
-            auto gridA = grid.accessor<c10::complex<float>, 2>();
+            at::Tensor grid = torch::zeros( {Nbatch, ny, nx}, options);
+            auto gridA = grid.accessor<c10::complex<float>, 3>();
 
             // Set kernel parameters
             float half_width_x = width / 2.0;
@@ -345,6 +338,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
 
                 // Cache the kernel for x since it is reused across the y loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
+                float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+
                 for( int x = x0; x <= x1; ++x ) {
                     cached_kernel_x[x - x0] = kaiser_bessel_kernel_1d(((float)x - kx) / half_width_x, param_x);
                     if(chop) {
@@ -353,29 +348,35 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 }
 
                 for(auto y = y0; y<= y1; ++y){
-                    float wy = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
+                    cached_kernel_y[y - y0] = kernel_norm * kaiser_bessel_kernel_1d(((float)y - ky) / (half_width_y), param_y);
                     if (chop){
-                        wy *= ((float)(2 * (y % 2) - 1));
+                        cached_kernel_y[y - y0] *= ((float)(2 * (y % 2) - 1));
                     }
+                }
 
-                    for(auto x = x0; x<= x1; ++x){
-                        float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                        
-                        // Grab weighted data point
-                        c10::complex<float> weighted_value = w * kdataA[idx];
-                        float real_weighted_value = weighted_value.real();
-                        float imag_weighted_value = weighted_value.imag();
+                for(auto b = 0; b < Nbatch; ++b){
+                    for(auto y = y0; y<= y1; ++y){
+                        float wy = cached_kernel_y[y - y0];
 
-                        // Grab pointers to grid location
-                        float *R = reinterpret_cast<float *>(&gridA[y][x].real_);
-                        float *I = reinterpret_cast<float *>(&gridA[y][x].imag_);
-                        
-                        // Atomic adds to prevent race conditions
-                        #pragma omp atomic
-                        *R += real_weighted_value;
-                        
-                        #pragma omp atomic
-                        *I += imag_weighted_value;
+                        for(auto x = x0; x<= x1; ++x){
+                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
+                       
+                            // Grab weighted data point
+                            c10::complex<float> weighted_value = w * kdataA[b][idx];
+                            float real_weighted_value = weighted_value.real();
+                            float imag_weighted_value = weighted_value.imag();
+                            
+                            // Grab pointers to grid location
+                            float *R = reinterpret_cast<float *>(&gridA[b][y][x].real_);
+                            float *I = reinterpret_cast<float *>(&gridA[b][y][x].imag_);
+                            
+                            // Atomic adds to prevent race conditions
+                            #pragma omp atomic
+                            *R += real_weighted_value;
+                            
+                            #pragma omp atomic
+                            *I += imag_weighted_value;
+                        }
 
                     } // x-kernel
                 } // y-kernel
@@ -393,8 +394,8 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
             
             // Allocate grid to contain the gridded data
             at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
-            at::Tensor grid = torch::zeros( {nz, ny, nx}, options);
-            auto gridA = grid.accessor<c10::complex<float>, 3>();
+            at::Tensor grid = torch::zeros( {Nbatch, nz, ny, nx}, options);
+            auto gridA = grid.accessor<c10::complex<float>, 4>();
 
             // Set kernel parameters
             float half_width_x = width / 2.0;
@@ -433,6 +434,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                 // cache the kernels for x and y since they are reused across the z loop
                 float cached_kernel_x[MAX_KERNEL_WIDTH+1];
                 float cached_kernel_y[MAX_KERNEL_WIDTH+1];
+                float cached_kernel_z[MAX_KERNEL_WIDTH+1];  
                 for( int y = y0; y <= y1; ++y ) {
                     cached_kernel_y[y - y0] = kaiser_bessel_kernel_1d(((float)y - ky) / half_width_y, param_y);
                     if(chop) {
@@ -447,33 +449,40 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
                     }
                 }
 
-                for(auto z = z0; z <= z1; ++z){
-                    float wz = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / (half_width_z), param_z);
-                    if (chop){
-                        wz *= ((float)(2 * (z % 2) - 1));
+                for( int z = z0; z <= z1; ++z ) {
+                    cached_kernel_z[z - z0] = kernel_norm*kaiser_bessel_kernel_1d(((float)z - kz) / half_width_z, param_z);
+                    if(chop) {
+                        cached_kernel_z[z - z0] *= ((float)(2 * (z % 2) - 1)); // Apply chop
                     }
+                }
 
-                    for(auto y = y0; y<= y1; ++y){
-                        float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y 
+                for(auto b = 0; b < Nbatch; ++b){
 
-                        for(auto x = x0; x<= x1; ++x){
-                            float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
-                            
-                            // Grab weighted data point
-                            c10::complex<float> weighted_value = w * kdataA[idx];
-                            float real_weighted_value = weighted_value.real();
-                            float imag_weighted_value = weighted_value.imag();
+                    for(auto z = z0; z <= z1; ++z){
+                        float wz = cached_kernel_z[z - z0]; // Reuse cached kernel value for z
 
-                            // Grab pointers to grid location
-                            float *R = reinterpret_cast<float *>(&gridA[z][y][x].real_);
-                            float *I = reinterpret_cast<float *>(&gridA[z][y][x].imag_);
+                        for(auto y = y0; y<= y1; ++y){
+                            float wy = wz * cached_kernel_y[y - y0]; // Reuse cached kernel value for y 
+
+                            for(auto x = x0; x<= x1; ++x){
+                                float w = wy * cached_kernel_x[x - x0]; // Reuse cached kernel value for x
                             
-                            // Atomic adds to prevent race conditions
-                            #pragma omp atomic
-                            *R += real_weighted_value;
-                            
-                            #pragma omp atomic
-                            *I += imag_weighted_value;
+                                // Grab weighted data point
+                                c10::complex<float> weighted_value = w * kdataA[b][idx];
+                                float real_weighted_value = weighted_value.real();
+                                float imag_weighted_value = weighted_value.imag();
+
+                                // Grab pointers to grid location
+                                float *R = reinterpret_cast<float *>(&gridA[b][z][y][x].real_);
+                                float *I = reinterpret_cast<float *>(&gridA[b][z][y][x].imag_);
+                                
+                                // Atomic adds to prevent race conditions
+                                #pragma omp atomic
+                                *R += real_weighted_value;
+                                
+                                #pragma omp atomic
+                                *I += imag_weighted_value;
+                            }
 
                         } // x-kernel
                     } // y-kernel
@@ -488,7 +497,7 @@ at::Tensor nufft_gridding(at::Tensor kdata, at::Tensor coords, at::Tensor N, dou
 
     // Should never get here but need to return something to compile
     at::TensorOptions options = torch::TensorOptions().dtype(torch::kComplexFloat);
-    at::Tensor grid = torch::zeros( {1}, options);
+    at::Tensor grid = torch::zeros( {1, 1, 1, 1}, options);
     return grid;
 }
 
@@ -509,51 +518,93 @@ void apodize(torch::Tensor output, double width, double beta, double oversamp, b
     
     // Check image size
     TORCH_CHECK(output.device().is_cpu(), "Only CPU tensors supported");
-    TORCH_CHECK(output.dim() == 3 || output.dim() == 2, "Expected 2D or 3D tensor for image size");
+    TORCH_CHECK(output.dim() == 4 || output.dim() == 3, "Expected tensor of shape (Nbatch, Nz, Ny, Nx) or (Nbatch, Ny, Nx)");
+    TORCH_CHECK(output.dtype() == torch::kComplexFloat, "Only complex float32 tensors supported");
 
     float scale_float = static_cast<float>(scale);
     int N_dim = output.dim();
 
     switch(N_dim){
-        case(2):{
-            auto gridA = output.accessor<c10::complex<float>, 2>();
+        case(3):{
+            // 2D Image Case
+            auto gridA = output.accessor<c10::complex<float>, 3>();
 
-            int nx = output.size(1);
-            int ny = output.size(0);
+            int nbatch = output.size(0);
+            int ny = output.size(1);
+            int nx = output.size(2);
 
             int nx_os = static_cast<int>(ceilf(nx * oversamp));
             int ny_os = static_cast<int>(ceilf(ny * oversamp));
 
+            // Precompute the apodization factors for each dimension and apply them to the grid
+            at::TensorOptions options = torch::TensorOptions().dtype(torch::kFloat32);
+            at::Tensor apod_tensor_x = torch::empty( {nx}, options);
+            at::Tensor apod_tensor_y = torch::empty( {ny}, options);
+            
+            auto winx = apod_tensor_x.accessor<float, 1>();
+            auto winy = apod_tensor_y.accessor<float, 1>();
+
+            for(int x = 0; x < nx; ++x) {
+                winx[x] = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
+            }
+            for(int y = 0; y < ny; ++y) {
+                winy[y] = scale_float * apodization_window_cpu(y, width, beta, ny, ny_os, chop);
+            }
+
             #pragma omp parallel for
             for(int y = 0; y < ny; ++y) {
-                float apod_y = apodization_window_cpu(y, width, beta, ny, ny_os, chop);
                 for(int x = 0; x < nx; ++x) {
-                    float apod_x = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
-                    gridA[y][x] *= c10::complex<float>(apod_x * apod_y * scale_float, 0.0f);
+                    c10::complex<float>apod_total(winx[x] * winy[y], 0.0f);
+                    for (int b = 0; b < nbatch; ++b) {
+                        gridA[b][y][x] *= apod_total;
+                    }
                 }
             }
         }break;
 
-        case(3):{
+        case(4):{
+            // 3D Image Case
+            auto gridA = output.accessor<c10::complex<float>, 4>();
 
-            auto gridA = output.accessor<c10::complex<float>, 3>();
-
-            int nx = output.size(2);
-            int ny = output.size(1);
-            int nz = output.size(0);
+            int nbatch = output.size(0);
+            int nz = output.size(1);
+            int ny = output.size(2);
+            int nx = output.size(3);
 
             int nx_os = static_cast<int>(ceilf(nx * oversamp));
             int ny_os = static_cast<int>(ceilf(ny * oversamp));
             int nz_os = static_cast<int>(ceilf(nz * oversamp));
             
+            auto options = torch::TensorOptions().dtype(torch::kFloat32);
+            
+            // Precompute the apodization factors for each dimension and apply them to the grid
+            at::Tensor apod_tensor_z = torch::empty( {nz}, options);
+            auto winz = apod_tensor_z.accessor<float, 1>();
+            for(int z = 0; z < nz; ++z) {
+                winz[z] = scale_float * apodization_window_cpu(z, width, beta, nz, nz_os, chop);
+            }
+
+            at::Tensor apod_tensor_y = torch::empty( {ny}, options);
+            auto winy = apod_tensor_y.accessor<float, 1>();
+            for(int y = 0; y < ny; ++y) {
+                winy[y] = apodization_window_cpu(y, width, beta, ny, ny_os, chop);
+            }
+
+            at::Tensor apod_tensor_x = torch::empty( {nx}, options);
+            auto winx = apod_tensor_x.accessor<float, 1>();
+            for(int x = 0; x < nx; ++x) {   
+                winx[x] = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
+            }
+
+
             #pragma omp parallel for
             for(int z = 0; z < nz; ++z) {
-                float apod_z = apodization_window_cpu(z, width, beta, nz, nz_os, chop);
                 for(int y = 0; y < ny; ++y) {
-                    float apod_y = apodization_window_cpu(y, width, beta, ny, ny_os, chop);
                     for(int x = 0; x < nx; ++x) {
-                        float apod_x = apodization_window_cpu(x, width, beta, nx, nx_os, chop);
-                        gridA[z][y][x] *= c10::complex<float>(apod_x * apod_y * apod_z * scale_float, 0.0f);
+                        c10::complex<float>apod_total(winx[x] * winy[y] * winz[z], 0.0f);
+                        for (int b = 0; b < nbatch; ++b) {
+                            gridA[b][z][y][x] *= apod_total;
+                        }
                     }
                 }
             }

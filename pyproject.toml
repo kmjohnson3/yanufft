@@ -1,6 +1,17 @@
 [build-system]
-requires = [
-    "setuptools",
-    "torch",
-]
+requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "yanufft"
+version = "0.0.1"
+description = "NUFFT backend ops"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["torch", "ninja"]
+
+[tool.setuptools.packages.find]
+include = ["yanufft*"]
+
+[tool.setuptools.package-data]
+yanufft = ["csrc/*.cpp", "csrc/cuda/*.cu"]

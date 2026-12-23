@@ -2,50 +2,27 @@ import torch
 import yanufft
 import math
 
+import data_sim
+
 if __name__ == "__main__":
 
     # Test the nufft and nufft_adjoint functions with fake data
     print("Testing NUFFT and NUFFT Adjoint...")
 
-    Nrun = 2 
+    Nrun = 2
+    coil_batch_size = None
+    Ndims = 2
+    N = 512
+    Ncoils = 32
+
+
     for run_number in range(Nrun):
     
         # Fake data
-        N = 256
-        Ncoils = 8
-        image = torch.zeros((N,N,N)).to(torch.complex64)
-        image[64:-64,64:-64,64:-64] = 1.0
-        smaps = torch.ones((Ncoils,N,N,N),dtype=torch.complex64)
-
-        # 3D Radial coordinates
-        kr = torch.linspace(-N/2, N/2, 2*N+1, dtype=torch.float32)
-
-        def sample_isotropic_directions_torch(n_points, device='cpu'):
-            phi = torch.rand(n_points, device=device) * 2 * torch.pi  # Uniform in [0, 2π]
-            cos_theta = torch.rand(n_points, device=device) * 2 - 1   # Uniform in [-1, 1]
-            theta = torch.acos(cos_theta)                             # θ ∈ [0, π]
-
-            x = torch.sin(theta) * torch.cos(phi)
-            y = torch.sin(theta) * torch.sin(phi)
-            z = torch.cos(theta)
-
-            return torch.stack((x, y, z), dim=1)
-
-        n_points = 5000
-        direction = sample_isotropic_directions_torch(n_points)
-
-        print(f'direction shape: {direction.shape}')
-        print(f'kr shape: {kr.shape}')
-        coord = direction[:, None, :] * kr[None,:, None]
-
-        coord = coord.reshape(-1,3)  # Reshape to (Npts, 3)
-        Npts = coord.shape[0]       
-
-        dcf = torch.ones((Npts,), dtype=torch.float32)
-        dcf = torch.sum(coord**2, dim=-1)
-
-        kdata = torch.ones((Npts,)).to(torch.complex64)
-        Ntensor = torch.tensor([N,N,N])
+        if Ndims == 2:
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data2D(N, Ncoils, n_points=N)
+        else:
+            image, smaps, coord, dcf, kdata, Ntensor = data_sim.get_data3D(N, Ncoils, n_points=N**2/20)
 
         if torch.cuda.is_available():
             devices = ["cuda", "cpu"]
@@ -72,13 +49,13 @@ if __name__ == "__main__":
             end_event = torch.cuda.Event(enable_timing=True)
 
             start_event.record()
-            grid = yanufft.ops.SENSE.apply(coord, image, smaps)
+            grid = yanufft.ops.SENSE.apply(coord, image, smaps, coil_batch_size)
             end_event.record()
             torch.cuda.synchronize()  # Wait for all kernels to finish
             time_nufft = start_event.elapsed_time(end_event)  # Time in milliseconds
 
             start_event.record()
-            out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps)
+            out_image = yanufft.ops.SENSEadjoint.apply(coord, grid * dcf, smaps, coil_batch_size)
             end_event.record()
             torch.cuda.synchronize()  # Wait for all kernels to finish
             time_nufft_adjoint = start_event.elapsed_time(end_event)  # Time in milliseconds
@@ -123,9 +100,10 @@ if __name__ == "__main__":
             
             import torchkbnufft as tkbn
             
-            im_size = (N, N, N)
+            im_size = [N, N, N] if Ndims == 3 else [N, N]
             oversamp = 1.25
-            grid_size = (int(N*oversamp), int(N*oversamp), int(N*oversamp))
+            Nos = int(N * oversamp)
+            grid_size = [Nos, Nos, Nos] if Ndims == 3 else [Nos, Nos]
             nufft_ob = tkbn.KbNufft(im_size=im_size, grid_size=grid_size).to(image)
             adjnufft_ob = tkbn.KbNufftAdjoint(im_size=im_size, grid_size=grid_size).to(image)
 
@@ -174,7 +152,7 @@ if __name__ == "__main__":
             coord_sp = sp.from_pytorch(coord)
             dcf_sp = sp.from_pytorch(dcf)
 
-            sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=1)
+            sense_op = mri.linop.Sense(smaps_sp, coord=coord_sp, weights=dcf_sp, coil_batch_size=coil_batch_size)
             sense_adjoint = sense_op.H
 
             start_event = torch.cuda.Event(enable_timing=True)
@@ -249,12 +227,16 @@ if __name__ == "__main__":
             for attribute, measurement in nufft_times.items():
                 offset = width * multiplier
                 rects = ax.bar(x + offset, measurement, width, label=attribute)
-                ax.bar_label(rects, padding=3, fmt='{:,.2f}')
+                ax.bar_label(rects, padding=3, fmt='{:,.3f}')
                 multiplier += 1
 
-            ax.set_ylim(0.01, 1000)  # Set y-axis limits for better visibility
+            if Ndims == 3:
+                ax.set_ylim(0.01, 1000)  # Set y-axis limits for better visibility
+            else:
+                ax.set_ylim(0.001, 100)  # Set y-axis limits for better visibility
+
             ax.set_ylabel('Time (s)')
-            ax.set_title('NUFFT Performance Comparison')
+            ax.set_title(f'Performance Comparison - Batch Size {coil_batch_size}')
             ax.set_xticks(x + width, algs)
             ax.legend(loc='upper left', ncols=3, fontsize=14)
             ax.yaxis.grid(True, linestyle='--', alpha=0.7)

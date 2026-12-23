@@ -1,3 +1,5 @@
-import torch
-from pathlib import Path
-from . import _C, ops
+from ._extension import load_extension
+
+load_extension()
+
+from . import ops  # noqa: E402
